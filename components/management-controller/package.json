@@ -16,7 +16,7 @@
   "dependencies": {
     "@kubernetes/client-node": "^1.4.0",
     "@vms/modules": "workspace:*",
-    "body-parser": "^2.3.0",
+    "body-parser": "^2.4.0",
     "cors": "^2.8.6",
     "crypto": "^1.0.1",
     "dotenv": "^17.4.2",

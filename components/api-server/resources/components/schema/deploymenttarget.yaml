@@ -17,7 +17,7 @@ schemas:
     x-apis:
       - user
       - deployment-manager
-      - site-hub
+      - deployment-monitor
     type: object
     required:
       - id
@@ -48,7 +48,7 @@ schemas:
         type: number
         default: 0
         x-sql: "INTEGER DEFAULT 0"
-        x-update: [ site-hub ]
+        x-update: [ deployment-monitor ]
       pendingchanges:
         type: boolean
         default: false

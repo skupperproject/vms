@@ -14,44 +14,57 @@
 
 schemas:
   DeploymentTarget:
+    x-apis:
+      - user
+      - deployment-manager
+      - site-hub
     type: object
     required:
       - id
     properties:
       id:
-        readOnly: true
         allOf:
           - $ref: "../common.yaml#/schemas/Uuid"
         x-sql: "UUID PRIMARY KEY DEFAULT gen_random_uuid()"
       name:
         type: string
         x-sql: "TEXT UNIQUE"
+        x-create: [ user ]
       footprint:
         allOf:
           - $ref: "../common.yaml#/schemas/Uuid"
         x-sql: "UUID REFERENCES Footprint (id)"
+        x-create: [ user ]
       repositorypath:
         type: string
         x-sql: "TEXT"
+        x-create: [ user ]
+        x-update: [ user ]
+      adminordinal:
+        type: number
+        default: 0
+        x-sql: "INTEGER DEFAULT 0"
+        x-update: [ user ]
+      operordinal:
+        type: number
+        default: 0
+        x-sql: "INTEGER DEFAULT 0"
+        x-update: [ site-hub ]
+      pendingchanges:
+        type: boolean
+        default: false
+        x-sql: "BOOLEAN DEFAULT false"
       status:
         type: string
         enum:
-          - never-connected
-          - connected
-          - disconnected
-        x-sql: "TEXT DEFAULT 'never-connected'"
-        default: "never-connected"
-      changestatus:
-        type: string
-        enum:
           - never-configured
-          - awaiting-trigger
-          - awaiting-review
           - updating-repo
+          - awaiting-review
           - syncing-repo
           - up-to-date
         x-sql: "TEXT DEFAULT 'never-configured'"
         default: "never-configured"
+        x-update: [ deployment-manager ]
 paths:
   /deploymenttargets:
     get:

@@ -17,6 +17,9 @@ schemas:
     type: object
     required:
       - id
+      - name
+      - apiurl
+      - config
     properties:
       id:
         readOnly: true
@@ -28,6 +31,9 @@ schemas:
         x-sql: "TEXT UNIQUE"
       apiurl:
         type: string
+        x-sql: "TEXT"
+      config:
+        type: object
         x-sql: "TEXT"
 paths:
   /footprints:

@@ -44,15 +44,31 @@ schemas:
         type: number
         default: 0
         x-sql: "INTEGER DEFAULT 0"
+        x-description: |
+          The only write access to this property is via the "push" action, which sets it to one
+          greater than operordinal.  This indicates to the DM that the content associated with this
+          target should be pushed down to the destination.
       operordinal:
         type: number
         default: 0
         x-sql: "INTEGER DEFAULT 0"
         x-update: [ deployment-monitor ]
+        x-description: |
+          The only write access to this property is through an update from the deployment-monitor, which
+          sets this to the ordinal that is actually running on the target.  When the oper and admin ordinals
+          are equal, this indicates to the DM that the status should be set to "up-to-date" and that no further
+          action is needed for this target.
       pendingchanges:
         type: boolean
         default: false
         x-sql: "BOOLEAN DEFAULT false"
+        x-description: |
+          There is no write access to this property via API.  The api-server will set this value to true when
+          any object associated with the deployment target is added, deleted, or updated.  The api-server will
+          set this value to false during the "push" operation.
+
+          This property should be used by the front ends to indicate to the user that a push is needed to move the
+          latest configuration to the target.
       status:
         type: string
         enum:
@@ -64,9 +80,17 @@ schemas:
         x-sql: "TEXT DEFAULT 'never-configured'"
         default: "never-configured"
         x-update: [ deployment-manager ]
+        x-description: |
+          The only write access to this property is via an update from the deployment manager.
+          'never-configured' - The initial state of the deployment target.
+          'updating-repo'    - The admin ordinal has been incremented and a configuration cycle has begun.
+          'awaiting-review'  - If there is a manual review (i.e. for a PR) occurring, this state is used.
+          'syncing-repo'     - The push process is complete and we are waiting for the artifacts to take effect at the target.
+          'up-to-date'       - The operational ordinal has caught up with the admin ordinal.
     x-actions:
       push:
-        x-sql: "UPDATE DeploymentTarget SET adminordinal = (operordinal + 1) WHERE Id = $1"
+        x-apis: [ user ]
+        x-sql: "UPDATE DeploymentTarget SET adminordinal = (operordinal + 1), pendingchanges = false WHERE Id = $1"
         x-args: [ dtid ]
 paths:
   /deploymenttargets:

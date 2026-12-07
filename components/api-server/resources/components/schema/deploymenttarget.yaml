@@ -50,9 +50,9 @@ schemas:
         default: 0
         x-sql: "INTEGER DEFAULT 0"
         x-description: |
-          The only write access to this property is via the "push" action, which sets it to one
-          greater than operordinal.  This indicates to the DM that the content associated with this
-          target should be pushed down to the destination.
+          The only write access to this property is via the "push" action, which increments the value
+          by one.  This indicates to the DM that the content associated with this target should be
+          pushed down to the destination when possible.
       operordinal:
         type: number
         default: 0
@@ -63,6 +63,16 @@ schemas:
           sets this to the ordinal that is actually running on the target.  When the oper and admin ordinals
           are equal, this indicates to the DM that the status should be set to "up-to-date" and that no further
           action is needed for this target.
+      currentordinal:
+        type: number
+        default: 0
+        x-sql: "INTEGER DEFAULT 0"
+        x-update: [deployment-manager]
+        x-description: |
+          The only write access to this property is through an update from the deployment-manager, which
+          sets this to the adminOrdinal of the snapshot that is currently being pushed to the target.  If the
+          current and operational ordinals are the same, but adminOrdinal is greater, the DM knows that it
+          must start a new push process for the adminOrdinal.
       pendingchanges:
         type: boolean
         default: false

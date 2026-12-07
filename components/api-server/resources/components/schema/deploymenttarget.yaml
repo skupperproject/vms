@@ -19,8 +19,6 @@ schemas:
       - deployment-manager
       - deployment-monitor
     type: object
-    required:
-      - id
     properties:
       id:
         allOf:
@@ -94,9 +92,24 @@ schemas:
         x-args: [ dtid ]
 paths:
   /deploymenttargets:
+    post:
+      summary: Create a new deployment target
+      tags: [Deployment Management]
+      operationId: createDeploymentTarget
+      responses:
+        "201":
+          description: Newly created deployment target
+          content:
+            application/json:
+              schema:
+                $ref: "#/schemas/DeploymentTarget"
+        "400":
+          $ref: "../common.yaml#/responses/BadRequest"
+        "500":
+          $ref: "../common.yaml#/responses/ServerError"
     get:
       summary: Get all deployment targets
-      tags: [DeploymentTargets]
+      tags: [Deployment Management]
       operationId: listDeploymentTargets
       responses:
         "200":
@@ -114,7 +127,7 @@ paths:
   /deploymenttargets/{id}:
     get:
       summary: Get deployment target by id
-      tags: [DeploymentTargets]
+      tags: [Deployment Management]
       operationId: readDeploymentTarget
       parameters:
         - name: id
@@ -137,9 +150,9 @@ paths:
         "500":
           $ref: "../common.yaml#/responses/ServerError"
   /deploymenttargets/{id}/push:
-    post:
+    put:
       operationId: pushToDeploymentTarget
-      tags: [DeploymentTargets]
+      tags: [Deployment Management]
       summary: Push to a deployment target.
       parameters:
         - name: id

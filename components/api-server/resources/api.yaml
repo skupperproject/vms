@@ -23,8 +23,7 @@ tags:
   - name: ApplicationNetworks
   - name: ApplicationNetworkLocations
   - name: ApplicationSites
-  - name: DeploymentTargets
-  - name: Footprints
+  - name: Deployment Management
   - name: Locations
   - name: Networks
   - name: NetworkAccessPoints

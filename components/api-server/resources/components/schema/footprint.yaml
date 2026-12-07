@@ -17,6 +17,9 @@ schemas:
     type: object
     required:
       - id
+      - name
+      - apiurl
+      - config
     properties:
       id:
         readOnly: true
@@ -29,12 +32,15 @@ schemas:
       apiurl:
         type: string
         x-sql: "TEXT"
+      config:
+        type: object
+        x-sql: "JSONB"
 paths:
   /footprints:
     get:
       summary: Get all deployment footprints
       operationId: listFootprints
-      tags: [Footprints]
+      tags: [Deployment Management]
       responses:
         "200":
           description: List of deployment footprints.
@@ -51,7 +57,7 @@ paths:
   /footprints/{id}:
     get:
       operationId: readFootprint
-      tags: [Footprints]
+      tags: [Deployment Management]
       summary: Get a deployment footprint by id
       description: Returns the deployment footprint referenced by id
       parameters:

@@ -29,10 +29,12 @@ schemas:
       name:
         type: string
         x-sql: "TEXT"
+        x-create: [user]
       networksite:
         allOf:
           - $ref: "../common.yaml#/schemas/Uuid"
         x-sql: "UUID REFERENCES NetworkSite (id) ON DELETE CASCADE"
+        x-create-path: [user]
       kind:
         type: string
         enum:
@@ -44,12 +46,15 @@ schemas:
       hostname:
         type: string
         x-sql: "TEXT"
+        x-update: [deployment-monitor]
       port:
         type: string
         x-sql: "TEXT"
+        x-update: [deployment-monitor]
       bindhost:
         type: string
         x-sql: "TEXT DEFAULT ''"
+        x-create: [user]
 paths:
   /networkaccesspoints:
     get:

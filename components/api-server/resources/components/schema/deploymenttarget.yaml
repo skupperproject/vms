@@ -14,49 +14,105 @@
 
 schemas:
   DeploymentTarget:
+    x-apis:
+      user:
+        post:
+          - /footprints/{fpid}/deploymenttargets
+        get:
+          ...
+        delete:
+      deployment-manager:
+      deployment-monitor:
+        put:
+          - /deploymenttargets/{id}
     type: object
-    required:
-      - id
     properties:
       id:
-        readOnly: true
         allOf:
           - $ref: "../common.yaml#/schemas/Uuid"
         x-sql: "UUID PRIMARY KEY DEFAULT gen_random_uuid()"
       name:
         type: string
         x-sql: "TEXT UNIQUE"
+        x-create: [user]
       footprint:
         allOf:
           - $ref: "../common.yaml#/schemas/Uuid"
         x-sql: "UUID REFERENCES Footprint (id)"
+        x-create: [user]
       repositorypath:
         type: string
         x-sql: "TEXT"
+        x-create: [user]
+        x-update: [user]
+      adminordinal:
+        type: number
+        default: 0
+        x-sql: "INTEGER DEFAULT 0"
+        x-description: |
+          The only write access to this property is via the "push" action, which sets it to one
+          greater than operordinal.  This indicates to the DM that the content associated with this
+          target should be pushed down to the destination.
+      operordinal:
+        type: number
+        default: 0
+        x-sql: "INTEGER DEFAULT 0"
+        x-update: [deployment-monitor]
+        x-description: |
+          The only write access to this property is through an update from the deployment-monitor, which
+          sets this to the ordinal that is actually running on the target.  When the oper and admin ordinals
+          are equal, this indicates to the DM that the status should be set to "up-to-date" and that no further
+          action is needed for this target.
+      pendingchanges:
+        type: boolean
+        default: false
+        x-sql: "BOOLEAN DEFAULT false"
+        x-description: |
+          There is no write access to this property via API.  The api-server will set this value to true when
+          any object associated with the deployment target is added, deleted, or updated.  The api-server will
+          set this value to false during the "push" operation.
+
+          This property should be used by the front ends to indicate to the user that a push is needed to move the
+          latest configuration to the target.
       status:
         type: string
         enum:
-          - never-connected
-          - connected
-          - disconnected
-        x-sql: "TEXT DEFAULT 'never-connected'"
-        default: "never-connected"
-      changestatus:
-        type: string
-        enum:
           - never-configured
-          - awaiting-trigger
-          - awaiting-review
           - updating-repo
+          - awaiting-review
           - syncing-repo
           - up-to-date
         x-sql: "TEXT DEFAULT 'never-configured'"
         default: "never-configured"
+        x-update: [deployment-manager]
+        x-description: |
+          The only write access to this property is via an update from the deployment manager.
+          'never-configured' - The initial state of the deployment target.
+          'updating-repo'    - The admin ordinal has been incremented and a configuration cycle has begun.
+          'awaiting-review'  - If there is a manual review (i.e. for a PR) occurring, this state is used.
+          'syncing-repo'     - The push process is complete and we are waiting for the artifacts to take effect at the target.
+          'up-to-date'       - The operational ordinal has caught up with the admin ordinal.
 paths:
+  /footprints/{fpid}/deploymenttargets:
+    post:
+      summary: Create a new deployment target
+      tags: [Deployment Management]
+      operationId: createDeploymentTarget
+      responses:
+        "201":
+          description: Newly created deployment target
+          content:
+            application/json:
+              schema:
+                $ref: "#/schemas/DeploymentTarget"
+        "400":
+          $ref: "../common.yaml#/responses/BadRequest"
+        "500":
+          $ref: "../common.yaml#/responses/ServerError"
   /deploymenttargets:
     get:
       summary: Get all deployment targets
-      tags: [DeploymentTargets]
+      tags: [Deployment Management]
       operationId: listDeploymentTargets
       responses:
         "200":
@@ -74,7 +130,7 @@ paths:
   /deploymenttargets/{id}:
     get:
       summary: Get deployment target by id
-      tags: [DeploymentTargets]
+      tags: [Deployment Management]
       operationId: readDeploymentTarget
       parameters:
         - name: id
@@ -97,9 +153,9 @@ paths:
         "500":
           $ref: "../common.yaml#/responses/ServerError"
   /deploymenttargets/{id}/push:
-    post:
+    put:
       operationId: pushToDeploymentTarget
-      tags: [DeploymentTargets]
+      tags: [Deployment Management]
       summary: Push to a deployment target.
       parameters:
         - name: id

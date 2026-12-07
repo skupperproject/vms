@@ -303,9 +303,9 @@ const deleteApplicationNetworkLocation = async function (req, res) {
 // DEPLOYMENT TARGETS ================================
 
 const createDeploymentTarget = async function (req, res) {
-    res.status(500).json({error: "not implemented"});
+    res.status(500).json({ error: "not implemented" });
     return 500;
-}
+};
 
 const listDeploymentTargets = async function (req, res) {
     let statusCode = 200;

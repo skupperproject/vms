@@ -15,9 +15,16 @@
 schemas:
   DeploymentTarget:
     x-apis:
-      - user
-      - deployment-manager
-      - deployment-monitor
+      user:
+        post:
+          - /footprints/{fpid}/deploymenttargets
+        get:
+          ...
+        delete:
+      deployment-manager:
+      deployment-monitor:
+        put:
+          - /deploymenttargets/{id}
     type: object
     properties:
       id:
@@ -27,17 +34,17 @@ schemas:
       name:
         type: string
         x-sql: "TEXT UNIQUE"
-        x-create: [ user ]
+        x-create: [user]
       footprint:
         allOf:
           - $ref: "../common.yaml#/schemas/Uuid"
         x-sql: "UUID REFERENCES Footprint (id)"
-        x-create: [ user ]
+        x-create: [user]
       repositorypath:
         type: string
         x-sql: "TEXT"
-        x-create: [ user ]
-        x-update: [ user ]
+        x-create: [user]
+        x-update: [user]
       adminordinal:
         type: number
         default: 0
@@ -50,7 +57,7 @@ schemas:
         type: number
         default: 0
         x-sql: "INTEGER DEFAULT 0"
-        x-update: [ deployment-monitor ]
+        x-update: [deployment-monitor]
         x-description: |
           The only write access to this property is through an update from the deployment-monitor, which
           sets this to the ordinal that is actually running on the target.  When the oper and admin ordinals
@@ -77,7 +84,7 @@ schemas:
           - up-to-date
         x-sql: "TEXT DEFAULT 'never-configured'"
         default: "never-configured"
-        x-update: [ deployment-manager ]
+        x-update: [deployment-manager]
         x-description: |
           The only write access to this property is via an update from the deployment manager.
           'never-configured' - The initial state of the deployment target.
@@ -85,13 +92,8 @@ schemas:
           'awaiting-review'  - If there is a manual review (i.e. for a PR) occurring, this state is used.
           'syncing-repo'     - The push process is complete and we are waiting for the artifacts to take effect at the target.
           'up-to-date'       - The operational ordinal has caught up with the admin ordinal.
-    x-actions:
-      push:
-        x-apis: [ user ]
-        x-sql: "UPDATE DeploymentTarget SET adminordinal = (operordinal + 1), pendingchanges = false WHERE Id = $1"
-        x-args: [ dtid ]
 paths:
-  /deploymenttargets:
+  /footprints/{fpid}/deploymenttargets:
     post:
       summary: Create a new deployment target
       tags: [Deployment Management]
@@ -107,6 +109,7 @@ paths:
           $ref: "../common.yaml#/responses/BadRequest"
         "500":
           $ref: "../common.yaml#/responses/ServerError"
+  /deploymenttargets:
     get:
       summary: Get all deployment targets
       tags: [Deployment Management]

@@ -175,6 +175,33 @@ func (s *Server) GetDeploymentTarget(id string) (apiclient.DeploymentTarget, boo
 	return apiclient.DeploymentTarget{}, false
 }
 
+// SetDeploymentTargetOperOrdinal simulates the in-namespace monitor reporting the deployed operOrdinal.
+func (s *Server) SetDeploymentTargetOperOrdinal(id string, operOrdinal int) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.data.DeploymentTargets {
+		if s.data.DeploymentTargets[i].ID == id {
+			s.data.DeploymentTargets[i].OperOrdinal = operOrdinal
+			return true
+		}
+	}
+	return false
+}
+
+// PushDeploymentTarget increments adminordinal and clears pendingchanges for id, returning the updated target.
+func (s *Server) PushDeploymentTarget(id string) (apiclient.DeploymentTarget, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.data.DeploymentTargets {
+		if s.data.DeploymentTargets[i].ID == id {
+			s.data.DeploymentTargets[i].AdminOrdinal++
+			s.data.DeploymentTargets[i].PendingChanges = false
+			return s.data.DeploymentTargets[i], true
+		}
+	}
+	return apiclient.DeploymentTarget{}, false
+}
+
 func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -238,11 +265,21 @@ func (s *Server) handleReadDeploymentTarget(w http.ResponseWriter, r *http.Reque
 	writeError(w, http.StatusNotFound, fmt.Sprintf("Deployment target not found: %s", id))
 }
 
+type deploymentTargetUpdateRequest struct {
+	CurrentOrdinal *int   `json:"currentordinal,omitempty"`
+	OperOrdinal    *int   `json:"operordinal,omitempty"`
+	Status         string `json:"status,omitempty"`
+}
+
 func (s *Server) handleUpdateDeploymentTarget(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	var update apiclient.DeploymentTargetStatusUpdate
+	var update deploymentTargetUpdateRequest
 	if err := json.NewDecoder(r.Body).Decode(&update); err != nil {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("Invalid JSON payload: %v", err))
+		return
+	}
+	if update.Status != "" && !apiclient.IsValidDeploymentTargetStatus(update.Status) {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("Invalid deployment target status: %s", update.Status))
 		return
 	}
 
@@ -250,7 +287,12 @@ func (s *Server) handleUpdateDeploymentTarget(w http.ResponseWriter, r *http.Req
 	defer s.mu.Unlock()
 	for i := range s.data.DeploymentTargets {
 		if s.data.DeploymentTargets[i].ID == id {
-			s.data.DeploymentTargets[i].CurrentOrdinal = update.CurrentOrdinal
+			if update.CurrentOrdinal != nil {
+				s.data.DeploymentTargets[i].CurrentOrdinal = *update.CurrentOrdinal
+			}
+			if update.OperOrdinal != nil {
+				s.data.DeploymentTargets[i].OperOrdinal = *update.OperOrdinal
+			}
 			if update.Status != "" {
 				s.data.DeploymentTargets[i].Status = update.Status
 			}
@@ -258,6 +300,7 @@ func (s *Server) handleUpdateDeploymentTarget(w http.ResponseWriter, r *http.Req
 			s.logger.Info("mock api-server updated deployment target",
 				"target_id", id,
 				"current_ordinal", updated.CurrentOrdinal,
+				"oper_ordinal", updated.OperOrdinal,
 				"status", updated.Status,
 			)
 			writeJSON(w, http.StatusOK, updated)

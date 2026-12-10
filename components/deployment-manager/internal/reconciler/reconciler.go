@@ -152,46 +152,95 @@ func (r *Reconciler) Reconcile(ctx context.Context, targetID string) error {
 			target.ID, target.Footprint, r.footprintID)
 	}
 
-	if target.AdminOrdinal > 0 && target.OperOrdinal == target.AdminOrdinal && target.Status == apiclient.StatusUpToDate {
-		r.logger.Info("deployment target is already up-to-date; skipping reconciliation",
-			"target_id", target.ID,
-			"ordinal", target.AdminOrdinal,
-		)
-		return nil
-	}
-
-	desiredState, err := r.apiClient.FetchDesiredState(ctx, target)
-	if err != nil {
-		return fmt.Errorf("fetch desired state: %w", err)
-	}
-
-	certBundle, err := r.certResolver.Resolve(ctx, desiredState)
-	if err != nil {
-		return fmt.Errorf("resolve certificates: %w", err)
-	}
-
-	desiredFiles, err := r.renderer.Render(ctx, desiredState, certBundle)
-	if err != nil {
-		return fmt.Errorf("render templates: %w", err)
-	}
-
-	currentFiles, err := r.workflow.GetCurrentState(ctx, target)
-	if err != nil {
-		return fmt.Errorf("read current git state: %w", err)
-	}
-
-	changes := diff.Compute(currentFiles, desiredFiles)
-	if changes.IsEmpty() {
-		r.logger.Info("no repository changes detected for deployment target",
+	if target.AdminOrdinal == 0 {
+		r.logger.Info("deployment target has no pushed ordinal yet; skipping reconciliation",
 			"target_id", target.ID,
 			"target_name", target.Name,
 		)
 		return nil
 	}
 
+	if target.OperOrdinal == target.AdminOrdinal {
+		if target.Status == apiclient.StatusUpToDate && target.CurrentOrdinal == target.AdminOrdinal {
+			r.logger.Info("deployment target is already up-to-date; skipping reconciliation",
+				"target_id", target.ID,
+				"ordinal", target.AdminOrdinal,
+			)
+			return nil
+		}
+		if err := r.apiClient.UpdateDeploymentTargetStatus(ctx, target.ID, apiclient.DeploymentTargetStatusUpdate{
+			CurrentOrdinal: target.AdminOrdinal,
+			Status:         apiclient.StatusUpToDate,
+		}); err != nil {
+			return fmt.Errorf("mark deployment target up-to-date: %w", err)
+		}
+		r.logger.Info("deployment target operational ordinal matches admin ordinal; marked up-to-date",
+			"target_id", target.ID,
+			"target_name", target.Name,
+			"ordinal", target.AdminOrdinal,
+		)
+		return nil
+	}
+
+	if target.CurrentOrdinal == target.AdminOrdinal {
+		r.logger.Info("deployment target admin ordinal already processed; skipping reconciliation",
+			"target_id", target.ID,
+			"target_name", target.Name,
+			"ordinal", target.AdminOrdinal,
+			"status", target.Status,
+		)
+		return nil
+	}
+
+	// Keep currentOrdinal unchanged while updating-repo is in flight so a crash before completion can re-run.
+	if target.Status != apiclient.StatusUpdatingRepo {
+		if err := r.apiClient.UpdateDeploymentTargetStatus(ctx, target.ID, apiclient.DeploymentTargetStatusUpdate{
+			CurrentOrdinal: target.CurrentOrdinal,
+			Status:         apiclient.StatusUpdatingRepo,
+		}); err != nil {
+			return fmt.Errorf("mark deployment target updating-repo: %w", err)
+		}
+	}
+
+	desiredState, err := r.apiClient.FetchDesiredState(ctx, target)
+	if err != nil {
+		return r.reportSyncFailed(ctx, target, fmt.Errorf("fetch desired state: %w", err))
+	}
+
+	certBundle, err := r.certResolver.Resolve(ctx, desiredState)
+	if err != nil {
+		return r.reportSyncFailed(ctx, target, fmt.Errorf("resolve certificates: %w", err))
+	}
+
+	desiredFiles, err := r.renderer.Render(ctx, desiredState, certBundle)
+	if err != nil {
+		return r.reportSyncFailed(ctx, target, fmt.Errorf("render templates: %w", err))
+	}
+
+	currentFiles, err := r.workflow.GetCurrentState(ctx, target)
+	if err != nil {
+		return r.reportSyncFailed(ctx, target, fmt.Errorf("read current git state: %w", err))
+	}
+
+	changes := diff.Compute(currentFiles, desiredFiles)
+	if changes.IsEmpty() {
+		if err := r.apiClient.UpdateDeploymentTargetStatus(ctx, target.ID, apiclient.DeploymentTargetStatusUpdate{
+			CurrentOrdinal: target.AdminOrdinal,
+			Status:         apiclient.StatusSyncingRepo,
+		}); err != nil {
+			return fmt.Errorf("report deployment target status after empty diff: %w", err)
+		}
+		r.logger.Info("no repository changes detected for deployment target; marked syncing-repo",
+			"target_id", target.ID,
+			"target_name", target.Name,
+			"admin_ordinal", target.AdminOrdinal,
+		)
+		return nil
+	}
+
 	result, err := r.workflow.Apply(ctx, target, changes)
 	if err != nil {
-		return fmt.Errorf("apply git workflow %s: %w", r.workflow.Name(), err)
+		return r.reportSyncFailed(ctx, target, fmt.Errorf("apply git workflow %s: %w", r.workflow.Name(), err))
 	}
 
 	nextStatus := result.NextStatus
@@ -215,6 +264,31 @@ func (r *Reconciler) Reconcile(ctx context.Context, targetID string) error {
 	)
 
 	return nil
+}
+
+func (r *Reconciler) reportSyncFailed(ctx context.Context, target apiclient.DeploymentTarget, cause error) error {
+	// Do not record a terminal sync-failed status when aborted by shutdown/context cancellation.
+	if ctx.Err() != nil {
+		return cause
+	}
+	if err := r.apiClient.UpdateDeploymentTargetStatus(ctx, target.ID, apiclient.DeploymentTargetStatusUpdate{
+		CurrentOrdinal: target.AdminOrdinal,
+		Status:         apiclient.StatusSyncFailed,
+	}); err != nil {
+		r.logger.Error("failed to report sync-failed status",
+			"target_id", target.ID,
+			"admin_ordinal", target.AdminOrdinal,
+			"error", err,
+		)
+		return fmt.Errorf("%w (also failed to report sync-failed: %w)", cause, err)
+	}
+	r.logger.Warn("marked deployment target sync-failed",
+		"target_id", target.ID,
+		"target_name", target.Name,
+		"admin_ordinal", target.AdminOrdinal,
+		"error", cause,
+	)
+	return cause
 }
 
 func (r *Reconciler) popNext() (string, bool) {

@@ -194,3 +194,25 @@ func TestHTTPClient_UpdateDeploymentTargetStatus(t *testing.T) {
 		t.Errorf("unexpected update payload: %+v", received)
 	}
 }
+
+func TestIsValidDeploymentTargetStatus(t *testing.T) {
+	valid := []string{
+		StatusNeverConfigured,
+		StatusUpdatingRepo,
+		StatusAwaitingReview,
+		StatusSyncingRepo,
+		StatusUpToDate,
+		StatusSyncFailed,
+	}
+	for _, status := range valid {
+		if !IsValidDeploymentTargetStatus(status) {
+			t.Errorf("IsValidDeploymentTargetStatus(%q) = false, want true", status)
+		}
+	}
+
+	for _, invalid := range []string{"", "unknown", "failed", "UP-TO-DATE"} {
+		if IsValidDeploymentTargetStatus(invalid) {
+			t.Errorf("IsValidDeploymentTargetStatus(%q) = true, want false", invalid)
+		}
+	}
+}

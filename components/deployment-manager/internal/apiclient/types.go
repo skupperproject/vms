@@ -32,7 +32,23 @@ const (
 	StatusAwaitingReview  = "awaiting-review"
 	StatusSyncingRepo     = "syncing-repo"
 	StatusUpToDate        = "up-to-date"
+	StatusSyncFailed      = "sync-failed"
 )
+
+// IsValidDeploymentTargetStatus reports whether status is a defined DeploymentTarget status value.
+func IsValidDeploymentTargetStatus(status string) bool {
+	switch status {
+	case StatusNeverConfigured,
+		StatusUpdatingRepo,
+		StatusAwaitingReview,
+		StatusSyncingRepo,
+		StatusUpToDate,
+		StatusSyncFailed:
+		return true
+	default:
+		return false
+	}
+}
 
 // Footprint mirrors components/api-server/resources/components/schema/footprint.yaml.
 type Footprint struct {

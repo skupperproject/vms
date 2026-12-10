@@ -20,6 +20,7 @@ under the License.
 package mockapi
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
@@ -118,5 +119,72 @@ func TestMockServer_PushIncrementsOrdinalAndCallsWebhook(t *testing.T) {
 	}
 	if updated.PendingChanges {
 		t.Errorf("PendingChanges = true, want false")
+	}
+}
+
+func TestMockServer_UpdateStatusValidationAndOperOrdinal(t *testing.T) {
+	mockSrv := NewServer(DefaultData(""), discardLogger())
+	ts := httptest.NewServer(mockSrv)
+	defer ts.Close()
+
+	client := apiclient.NewHTTPClient(ts.URL, ts.Client(), discardLogger())
+
+	// Accept sync-failed status update.
+	if err := client.UpdateDeploymentTargetStatus(context.Background(), DefaultDeploymentTargetID, apiclient.DeploymentTargetStatusUpdate{
+		CurrentOrdinal: 1,
+		Status:         apiclient.StatusSyncFailed,
+	}); err != nil {
+		t.Fatalf("UpdateDeploymentTargetStatus(sync-failed) error: %v", err)
+	}
+
+	got, ok := mockSrv.GetDeploymentTarget(DefaultDeploymentTargetID)
+	if !ok {
+		t.Fatalf("target not found")
+	}
+	if got.CurrentOrdinal != 1 || got.Status != apiclient.StatusSyncFailed || got.OperOrdinal != 0 {
+		t.Errorf("unexpected target after sync-failed update: %+v", got)
+	}
+
+	// Simulate in-namespace monitor updating operordinal without clobbering currentordinal/status.
+	req, err := http.NewRequest(
+		http.MethodPut,
+		ts.URL+"/api/v1alpha1/deploymenttargets/"+DefaultDeploymentTargetID,
+		bytes.NewBufferString(`{"operordinal":1}`),
+	)
+	if err != nil {
+		t.Fatalf("build operordinal request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("operordinal request: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("operordinal update status = %d, want 200", resp.StatusCode)
+	}
+
+	got, _ = mockSrv.GetDeploymentTarget(DefaultDeploymentTargetID)
+	if got.OperOrdinal != 1 || got.CurrentOrdinal != 1 || got.Status != apiclient.StatusSyncFailed {
+		t.Errorf("unexpected target after operordinal update: %+v", got)
+	}
+
+	// Reject unknown status values.
+	badReq, err := http.NewRequest(
+		http.MethodPut,
+		ts.URL+"/api/v1alpha1/deploymenttargets/"+DefaultDeploymentTargetID,
+		bytes.NewBufferString(`{"status":"not-a-real-status"}`),
+	)
+	if err != nil {
+		t.Fatalf("build invalid status request: %v", err)
+	}
+	badReq.Header.Set("Content-Type", "application/json")
+	badResp, err := ts.Client().Do(badReq)
+	if err != nil {
+		t.Fatalf("invalid status request: %v", err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("invalid status code = %d, want 400", badResp.StatusCode)
 	}
 }

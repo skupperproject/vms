@@ -9,6 +9,9 @@ components/console/dist/
 # Helm / templating — Prettier can break Go-template syntax
 charts/**/templates/**
 charts/**/*.gotmpl
+components/deployment-manager/**/templates/**
+*.tmpl
+*.gotmpl
 
 # Large or generated assets
 *.min.js

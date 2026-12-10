@@ -1,0 +1,38 @@
+# Placeholder manifest rendered by Deployment Manager (version: {{ .Version }})
+site:
+  id: {{ .Site.ID }}
+  name: {{ .Site.Name }}
+  edge: {{ .Site.Edge }}
+  network: {{ .Site.Network }}
+  location: {{ .Site.Location }}
+  deploymentTarget: {{ .Target.ID }}
+  ordinal: {{ .Target.AdminOrdinal }}
+{{- if .AccessPoints }}
+accessPoints:
+{{- range .AccessPoints }}
+  - id: {{ .ID }}
+    name: {{ .Name }}
+    kind: {{ .Kind }}
+{{- if .Hostname }}
+    hostname: {{ .Hostname }}
+{{- end }}
+{{- if .Port }}
+    port: "{{ .Port }}"
+{{- end }}
+{{- if .BindHost }}
+    bindHost: {{ .BindHost }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if .Links }}
+links:
+{{- range .Links }}
+  - id: {{ .ID }}
+    accessPoint: {{ .AccessPoint }}
+    cost: {{ .Cost }}
+{{- with index $.RemoteAccessPoints .AccessPoint }}
+    remoteHost: {{ .Hostname }}
+    remotePort: "{{ .Port }}"
+{{- end }}
+{{- end }}
+{{- end }}

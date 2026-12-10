@@ -20,6 +20,7 @@
 ##
 
 ARG CONSOLE_VERSION=development
+ARG GO_IMAGE_BASE_TAG=1.26
 
 # Stage 1: Base image with package manager
 FROM registry.access.redhat.com/ubi10/ubi-minimal:latest AS base
@@ -153,3 +154,37 @@ USER 10000
 
 EXPOSE 8085
 CMD ["node", "index.js"]
+
+# Stage: Build Go deployment-manager binary (follows skupperproject/skupper Dockerfile.controller)
+FROM --platform=$BUILDPLATFORM golang:${GO_IMAGE_BASE_TAG} AS deployment-manager-builder
+
+ARG TARGETARCH
+
+WORKDIR /go/src/app
+
+COPY components/deployment-manager/go.mod components/deployment-manager/go.sum* ./
+RUN --mount=type=cache,target=/go/pkg/mod \
+    go mod download
+
+COPY components/deployment-manager/ ./
+
+ENV CGO_ENABLED=0
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    GOOS=linux GOARCH=${TARGETARCH} go build -o /out/deployment-manager ./cmd/deployment-manager
+
+# Production image - deployment-manager
+FROM scratch AS vms-deployment-manager
+LABEL \
+    org.opencontainers.image.title="Skupper VMS Deployment Manager" \
+    org.opencontainers.image.description="Bridges Skupper VMS api-server state to target Git repositories"
+
+WORKDIR /app
+
+COPY --from=deployment-manager-builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
+COPY --from=deployment-manager-builder /out/deployment-manager /app/deployment-manager
+
+USER 10000
+
+EXPOSE 8085
+CMD ["/app/deployment-manager"]

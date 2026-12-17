@@ -1,0 +1,4 @@
+bin/
+deployment-manager
+mock-api-server
+coverage.out

@@ -1,4 +1,10 @@
-# Site controller (SC) — Agent Guide
+# Site controller (SC) — DEPRECATED
+
+This component is deprecated. Do not load it into context for agent work.
+
+Stop here unless the task explicitly says to change this legacy component, or explicitly asks how this legacy component behaved. The sections below are for that case only. Do not use them to answer questions about current behavior.
+
+## Overview
 
 Per-site orchestration at backbone and member sites: claim redemption, local kube sync, ingress, and participant API.
 

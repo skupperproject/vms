@@ -1,10 +1,10 @@
 # `@vms/modules` — Agent Guide
 
-Shared library for SkupperVMS: AMQP, kube helpers, protocol messages, state-sync, logging, and utilities. Pure, reusable code used by both MC and SC.
+Shared library for SkupperVMS: AMQP, kube helpers, protocol messages, state-sync, logging, and utilities. Any component can use these modules.
 
 ## Scope
 
-Edit this package when adding or changing helpers shared by MC and SC. Do not put Express routes, Postgres access, OIDC, UI logic, or controller-specific orchestration here.
+Edit this package when adding or changing helpers shared across components. Do not put Express routes, Postgres access, OIDC, UI logic, or component-specific orchestration here.
 
 ## Key modules
 
@@ -26,19 +26,17 @@ Library only — no standalone process.
 ## Conventions
 
 - **Side-effect-free on import** — modules initialize only when `Start()` (or equivalent) is called with injected deps.
-- **No Express, `pg`, or component deps** — keep this package free of controller/UI packages.
+- **No Express, `pg`, or component deps** — keep this package free of component packages.
 - **Constants live in `common.js`** — AMQP addresses, K8s annotation keys (`vms/state-*`, `vms/tls-inject`, …), state types, object names. Prefer reusing these constants rather than introducing new annotation keys or object names.
-- Prefer named exports; controllers typically use subpath imports.
+- Prefer named exports; components typically use subpath imports.
 
 ## Testing
 
-Colocated unit tests: `src/*.test.js`. Prefer pure unit tests; mock I/O at module boundaries when needed.
-
-Shared Vitest rules and layout: [docs/notes/testing.md](../docs/notes/testing.md).
+Colocated unit tests: `src/*.test.js`. Prefer pure unit tests; mock I/O at module boundaries when needed. Run `pnpm test:unit` from the repo root.
 
 ## Constraints
 
-- Do **not** add controller or console logic here — keep it in MC/SC/console.
+- Do **not** add component-specific logic here. Keep that in the component that owns it.
 - Keep this package free of HTTP/API and DB concerns. `state-sync` is designed to run over AMQP, not tied to HTTP.
 - Do not introduce secrets or env-specific config; callers pass configuration in.
-- **Preserve backwards compatibility** — changes to exported modules affect both controllers. Avoid breaking public APIs unless the change is explicitly requested.
+- **Preserve backwards compatibility** — changes to exported modules affect every component that imports them. Avoid breaking public APIs unless the change is explicitly requested.

@@ -1,4 +1,10 @@
-# Management controller (MC) — Agent Guide
+# Management controller — DEPRECATED
+
+This component is deprecated. Do not load it into context for agent work.
+
+Stop here unless the task explicitly says to change this legacy component, or explicitly asks how this legacy component behaved. The sections below are for that case only. Do not use them to answer questions about current behavior.
+
+## Overview
 
 Central control plane for SkupperVMS: Postgres, admin/user APIs, certificate management, kube sync, claim server, and console host.
 

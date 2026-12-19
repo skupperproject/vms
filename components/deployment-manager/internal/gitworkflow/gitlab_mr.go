@@ -56,3 +56,12 @@ func (w *GitLabMergeRequestWorkflow) Apply(_ context.Context, target apiclient.D
 	logStubApply(w.logger, w.Name(), target, changes, apiclient.StatusAwaitingReview)
 	return Result{NextStatus: apiclient.StatusAwaitingReview}, nil
 }
+
+func (w *GitLabMergeRequestWorkflow) CheckReviewStatus(_ context.Context, target apiclient.DeploymentTarget) (ReviewState, error) {
+	w.logger.Debug("checking merge request status (stub)",
+		"workflow", w.Name(),
+		"target_id", target.ID,
+		"current_ordinal", target.CurrentOrdinal,
+	)
+	return ReviewStateOpen, nil
+}

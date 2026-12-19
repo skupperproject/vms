@@ -38,6 +38,7 @@ const apiPrefix = "/api/v1alpha1"
 // Client defines the api-server operations required by the Deployment Manager.
 type Client interface {
 	GetFootprint(ctx context.Context, footprintID string) (Footprint, error)
+	ListDeploymentTargets(ctx context.Context, footprintID string) ([]DeploymentTarget, error)
 	GetDeploymentTarget(ctx context.Context, targetID string) (DeploymentTarget, error)
 	FetchDesiredState(ctx context.Context, target DeploymentTarget) (DesiredState, error)
 	UpdateDeploymentTargetStatus(ctx context.Context, targetID string, update DeploymentTargetStatusUpdate) error
@@ -90,6 +91,21 @@ func (c *HTTPClient) GetFootprint(ctx context.Context, footprintID string) (Foot
 		return Footprint{}, fmt.Errorf("get footprint %s: %w", footprintID, err)
 	}
 	return fp, nil
+}
+
+func (c *HTTPClient) ListDeploymentTargets(ctx context.Context, footprintID string) ([]DeploymentTarget, error) {
+	var allTargets []DeploymentTarget
+	if err := c.getJSON(ctx, apiPrefix+"/deploymenttargets", &allTargets); err != nil {
+		return nil, fmt.Errorf("list deployment targets: %w", err)
+	}
+
+	matching := make([]DeploymentTarget, 0, len(allTargets))
+	for _, dt := range allTargets {
+		if dt.Footprint == footprintID {
+			matching = append(matching, dt)
+		}
+	}
+	return matching, nil
 }
 
 func (c *HTTPClient) GetDeploymentTarget(ctx context.Context, targetID string) (DeploymentTarget, error) {

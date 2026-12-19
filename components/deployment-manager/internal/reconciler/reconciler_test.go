@@ -91,8 +91,8 @@ func TestReconcile_EndToEndWithMockAPI(t *testing.T) {
 	if len(updates) != 2 {
 		t.Fatalf("status update count = %d, want 2: %+v", len(updates), updates)
 	}
-	if updates[0].CurrentOrdinal != 0 || updates[0].Status != apiclient.StatusUpdatingRepo {
-		t.Errorf("first update = %+v, want {CurrentOrdinal:0 Status:updating-repo}", updates[0])
+	if updates[0].CurrentOrdinal != 1 || updates[0].Status != apiclient.StatusUpdatingRepo {
+		t.Errorf("first update = %+v, want {CurrentOrdinal:1 Status:updating-repo}", updates[0])
 	}
 	if updates[1].CurrentOrdinal != 1 || updates[1].Status != apiclient.StatusSyncingRepo {
 		t.Errorf("second update = %+v, want {CurrentOrdinal:1 Status:syncing-repo}", updates[1])
@@ -180,6 +180,140 @@ func TestReconcile_ConvergedMarksUpToDateAndSkipsSubsequentRuns(t *testing.T) {
 	}
 }
 
+func TestReconcile_SkipsWhenAdminOrdinalLessThanOperOrdinal(t *testing.T) {
+	data := mockapi.DefaultData("")
+	data.DeploymentTargets[0].AdminOrdinal = 1
+	data.DeploymentTargets[0].CurrentOrdinal = 1
+	data.DeploymentTargets[0].OperOrdinal = 2
+	data.DeploymentTargets[0].Status = apiclient.StatusSyncingRepo
+
+	mockSrv := mockapi.NewServer(data, testLogger())
+	ts := httptest.NewServer(mockSrv)
+	defer ts.Close()
+
+	client := &recordingClient{Client: apiclient.NewHTTPClient(ts.URL, ts.Client(), testLogger())}
+	renderer, _ := templates.NewEmbeddedRenderer(testLogger())
+	wf := &noopWorkflow{}
+	rec := New(mockapi.DefaultFootprintID, client, certs.NewNoopResolver(testLogger()), renderer, wf, testLogger())
+
+	if err := rec.Reconcile(context.Background(), mockapi.DefaultDeploymentTargetID); err != nil {
+		t.Fatalf("Reconcile error: %v", err)
+	}
+	if wf.applyCalls.Load() != 0 {
+		t.Errorf("apply calls = %d, want 0", wf.applyCalls.Load())
+	}
+	if len(client.Updates()) != 0 {
+		t.Errorf("status updates = %+v, want none", client.Updates())
+	}
+}
+
+func TestReconcile_SerializesRolloutUntilOperOrdinalCatchesUp(t *testing.T) {
+	for _, inFlightStatus := range []string{apiclient.StatusSyncingRepo, apiclient.StatusAwaitingReview} {
+		t.Run(inFlightStatus, func(t *testing.T) {
+			data := mockapi.DefaultData("")
+			data.DeploymentTargets[0].AdminOrdinal = 2
+			data.DeploymentTargets[0].CurrentOrdinal = 1
+			data.DeploymentTargets[0].OperOrdinal = 0
+			data.DeploymentTargets[0].Status = inFlightStatus
+
+			mockSrv := mockapi.NewServer(data, testLogger())
+			ts := httptest.NewServer(mockSrv)
+			defer ts.Close()
+
+			client := &recordingClient{Client: apiclient.NewHTTPClient(ts.URL, ts.Client(), testLogger())}
+			renderer, _ := templates.NewEmbeddedRenderer(testLogger())
+			wf := &noopWorkflow{}
+			rec := New(mockapi.DefaultFootprintID, client, certs.NewNoopResolver(testLogger()), renderer, wf, testLogger())
+
+			// While rollout 1 is still in flight (oper=0 < current=1), rollout 2 must wait.
+			if err := rec.Reconcile(context.Background(), mockapi.DefaultDeploymentTargetID); err != nil {
+				t.Fatalf("in-flight Reconcile error: %v", err)
+			}
+			if wf.applyCalls.Load() != 0 {
+				t.Errorf("apply calls while rollout 1 in flight = %d, want 0", wf.applyCalls.Load())
+			}
+			if len(client.Updates()) != 0 {
+				t.Errorf("status updates while rollout 1 in flight = %+v, want none", client.Updates())
+			}
+
+			// Once operOrdinal catches up to currentOrdinal (1 == 1 < admin=2), rollout 2 starts immediately.
+			if !mockSrv.SetDeploymentTargetOperOrdinal(mockapi.DefaultDeploymentTargetID, 1) {
+				t.Fatalf("failed to set operOrdinal")
+			}
+			if err := rec.Reconcile(context.Background(), mockapi.DefaultDeploymentTargetID); err != nil {
+				t.Fatalf("next-rollout Reconcile error: %v", err)
+			}
+			if wf.applyCalls.Load() != 1 {
+				t.Errorf("apply calls after operOrdinal caught up = %d, want 1", wf.applyCalls.Load())
+			}
+			got, _ := mockSrv.GetDeploymentTarget(mockapi.DefaultDeploymentTargetID)
+			if got.CurrentOrdinal != 2 || got.Status != apiclient.StatusSyncingRepo {
+				t.Errorf("target after rollout 2 = %+v, want currentOrdinal=2 status=syncing-repo", got)
+			}
+		})
+	}
+}
+
+func TestReconcile_RecoversFromUpdatingRepoAfterCrash(t *testing.T) {
+	t.Run("same_ordinal", func(t *testing.T) {
+		data := mockapi.DefaultData("")
+		data.DeploymentTargets[0].AdminOrdinal = 1
+		data.DeploymentTargets[0].CurrentOrdinal = 1
+		data.DeploymentTargets[0].OperOrdinal = 0
+		data.DeploymentTargets[0].Status = apiclient.StatusUpdatingRepo
+
+		mockSrv := mockapi.NewServer(data, testLogger())
+		ts := httptest.NewServer(mockSrv)
+		defer ts.Close()
+
+		client := &recordingClient{Client: apiclient.NewHTTPClient(ts.URL, ts.Client(), testLogger())}
+		renderer, _ := templates.NewEmbeddedRenderer(testLogger())
+		wf := &noopWorkflow{}
+		rec := New(mockapi.DefaultFootprintID, client, certs.NewNoopResolver(testLogger()), renderer, wf, testLogger())
+
+		if err := rec.Reconcile(context.Background(), mockapi.DefaultDeploymentTargetID); err != nil {
+			t.Fatalf("recovery Reconcile error: %v", err)
+		}
+		if wf.applyCalls.Load() != 1 {
+			t.Errorf("apply calls = %d, want 1", wf.applyCalls.Load())
+		}
+		updates := client.Updates()
+		if len(updates) != 1 || updates[0].CurrentOrdinal != 1 || updates[0].Status != apiclient.StatusSyncingRepo {
+			t.Errorf("updates = %+v, want single update {CurrentOrdinal:1 Status:syncing-repo}", updates)
+		}
+	})
+
+	t.Run("newer_ordinal_pushed_during_downtime", func(t *testing.T) {
+		data := mockapi.DefaultData("")
+		data.DeploymentTargets[0].AdminOrdinal = 2
+		data.DeploymentTargets[0].CurrentOrdinal = 1
+		data.DeploymentTargets[0].OperOrdinal = 0
+		data.DeploymentTargets[0].Status = apiclient.StatusUpdatingRepo
+
+		mockSrv := mockapi.NewServer(data, testLogger())
+		ts := httptest.NewServer(mockSrv)
+		defer ts.Close()
+
+		client := &recordingClient{Client: apiclient.NewHTTPClient(ts.URL, ts.Client(), testLogger())}
+		renderer, _ := templates.NewEmbeddedRenderer(testLogger())
+		wf := &noopWorkflow{}
+		rec := New(mockapi.DefaultFootprintID, client, certs.NewNoopResolver(testLogger()), renderer, wf, testLogger())
+
+		if err := rec.Reconcile(context.Background(), mockapi.DefaultDeploymentTargetID); err != nil {
+			t.Fatalf("recovery Reconcile error: %v", err)
+		}
+		if wf.applyCalls.Load() != 1 {
+			t.Errorf("apply calls = %d, want 1", wf.applyCalls.Load())
+		}
+		updates := client.Updates()
+		if len(updates) != 2 ||
+			updates[0].CurrentOrdinal != 2 || updates[0].Status != apiclient.StatusUpdatingRepo ||
+			updates[1].CurrentOrdinal != 2 || updates[1].Status != apiclient.StatusSyncingRepo {
+			t.Errorf("updates = %+v, want updating-repo(2) then syncing-repo(2)", updates)
+		}
+	})
+}
+
 func TestReconcile_SkipsWhenCurrentOrdinalAlreadyProcessed(t *testing.T) {
 	statuses := []string{
 		apiclient.StatusAwaitingReview,
@@ -227,7 +361,7 @@ func TestReconcile_ReportsSyncFailedAndRecoversOnNextPush(t *testing.T) {
 	wf := &noopWorkflow{applyErr: errors.New("git remote rejected push")}
 	rec := New(mockapi.DefaultFootprintID, client, certs.NewNoopResolver(testLogger()), renderer, wf, testLogger())
 
-	// First attempt fails -> transitions updating-repo (current=0) -> sync-failed (current=1).
+	// First attempt fails -> transitions updating-repo (current=1) -> sync-failed (current=1).
 	err := rec.Reconcile(context.Background(), mockapi.DefaultDeploymentTargetID)
 	if err == nil {
 		t.Fatalf("expected reconciliation error")
@@ -239,7 +373,7 @@ func TestReconcile_ReportsSyncFailedAndRecoversOnNextPush(t *testing.T) {
 	}
 	updates := client.Updates()
 	if len(updates) != 2 ||
-		updates[0].Status != apiclient.StatusUpdatingRepo || updates[0].CurrentOrdinal != 0 ||
+		updates[0].Status != apiclient.StatusUpdatingRepo || updates[0].CurrentOrdinal != 1 ||
 		updates[1].Status != apiclient.StatusSyncFailed || updates[1].CurrentOrdinal != 1 {
 		t.Fatalf("unexpected updates after failure: %+v", updates)
 	}
@@ -291,8 +425,18 @@ func TestReconcile_DoesNotReportSyncFailedOnContextCancel(t *testing.T) {
 	}
 
 	got, _ := mockSrv.GetDeploymentTarget(mockapi.DefaultDeploymentTargetID)
-	if got.Status != apiclient.StatusUpdatingRepo || got.CurrentOrdinal != 0 {
-		t.Errorf("target after cancel = %+v, want status=updating-repo currentOrdinal=0", got)
+	if got.Status != apiclient.StatusUpdatingRepo || got.CurrentOrdinal != 1 {
+		t.Errorf("target after cancel = %+v, want status=updating-repo currentOrdinal=1", got)
+	}
+
+	// A subsequent pass after restart recovers from updating-repo because currentOrdinal > operOrdinal.
+	wf.onApply = nil
+	if err := rec.Reconcile(context.Background(), mockapi.DefaultDeploymentTargetID); err != nil {
+		t.Fatalf("recovery Reconcile after cancel error: %v", err)
+	}
+	got, _ = mockSrv.GetDeploymentTarget(mockapi.DefaultDeploymentTargetID)
+	if got.Status != apiclient.StatusSyncingRepo || got.CurrentOrdinal != 1 {
+		t.Errorf("target after recovery = %+v, want status=syncing-repo currentOrdinal=1", got)
 	}
 }
 
@@ -434,7 +578,8 @@ func TestReconciler_CoalescesAndRerunsDirtyTarget(t *testing.T) {
 
 	<-bc.started
 	// Simulate a new push arriving alongside duplicate webhooks while the first pass is in flight;
-	// they should coalesce into a single dirty re-run for the new adminOrdinal.
+	// they should coalesce into a single dirty re-run. Because rollout 1 is still syncing (oper=0),
+	// the dirty re-run inspects the target and waits until operOrdinal catches up.
 	if _, ok := mockSrv.PushDeploymentTarget(mockapi.DefaultDeploymentTargetID); !ok {
 		t.Fatalf("failed to push target")
 	}
@@ -443,6 +588,29 @@ func TestReconciler_CoalescesAndRerunsDirtyTarget(t *testing.T) {
 	close(bc.release)
 
 	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if bc.calls.Load() == 2 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	if got := bc.calls.Load(); got != 2 {
+		t.Fatalf("GetDeploymentTarget calls = %d, want 2 (initial + single coalesced dirty re-run)", got)
+	}
+	if got := wf.applyCalls.Load(); got != 1 {
+		t.Fatalf("apply calls while rollout 1 still syncing = %d, want 1", got)
+	}
+
+	// Once operOrdinal reaches 1, the next webhook reconciles the queued adminOrdinal=2.
+	if !mockSrv.SetDeploymentTargetOperOrdinal(mockapi.DefaultDeploymentTargetID, 1) {
+		t.Fatalf("failed to set operOrdinal")
+	}
+	if err := rec.Enqueue(mockapi.DefaultDeploymentTargetID); err != nil {
+		t.Fatalf("enqueue after operOrdinal update failed: %v", err)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
 		if wf.applyCalls.Load() == 2 {
 			break
@@ -454,10 +622,10 @@ func TestReconciler_CoalescesAndRerunsDirtyTarget(t *testing.T) {
 	wg.Wait()
 
 	if got := wf.applyCalls.Load(); got != 2 {
-		t.Errorf("apply calls = %d, want 2 (initial + coalesced dirty re-run)", got)
+		t.Errorf("apply calls = %d, want 2", got)
 	}
-	if got := bc.calls.Load(); got != 2 {
-		t.Errorf("GetDeploymentTarget calls = %d, want 2", got)
+	if got := bc.calls.Load(); got != 3 {
+		t.Errorf("GetDeploymentTarget calls = %d, want 3", got)
 	}
 	target, _ := mockSrv.GetDeploymentTarget(mockapi.DefaultDeploymentTargetID)
 	if target.CurrentOrdinal != 2 || target.Status != apiclient.StatusSyncingRepo {
@@ -466,4 +634,173 @@ func TestReconciler_CoalescesAndRerunsDirtyTarget(t *testing.T) {
 	if err := rec.Enqueue(mockapi.DefaultDeploymentTargetID); err != ErrShuttingDown {
 		t.Errorf("Enqueue after shutdown = %v, want ErrShuttingDown", err)
 	}
+}
+
+type reviewStubWorkflow struct {
+	mu           sync.Mutex
+	nextStatus   string
+	reviewStates map[int]gitworkflow.ReviewState
+	applyCalls   atomic.Int32
+}
+
+func (w *reviewStubWorkflow) Name() string { return gitworkflow.TypeGitHubPullRequest }
+func (w *reviewStubWorkflow) GetCurrentState(_ context.Context, _ apiclient.DeploymentTarget) (map[string][]byte, error) {
+	return map[string][]byte{}, nil
+}
+func (w *reviewStubWorkflow) Apply(_ context.Context, _ apiclient.DeploymentTarget, _ diff.ChangeSet) (gitworkflow.Result, error) {
+	w.applyCalls.Add(1)
+	status := w.nextStatus
+	if status == "" {
+		status = apiclient.StatusAwaitingReview
+	}
+	return gitworkflow.Result{NextStatus: status}, nil
+}
+func (w *reviewStubWorkflow) CheckReviewStatus(_ context.Context, target apiclient.DeploymentTarget) (gitworkflow.ReviewState, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if state, ok := w.reviewStates[target.CurrentOrdinal]; ok {
+		return state, nil
+	}
+	return gitworkflow.ReviewStateOpen, nil
+}
+
+func TestReconciler_CheckAwaitingReviews(t *testing.T) {
+	t.Run("open_keeps_awaiting_review", func(t *testing.T) {
+		data := mockapi.DefaultData("")
+		data.DeploymentTargets[0].AdminOrdinal = 1
+		data.DeploymentTargets[0].CurrentOrdinal = 1
+		data.DeploymentTargets[0].OperOrdinal = 0
+		data.DeploymentTargets[0].Status = apiclient.StatusAwaitingReview
+
+		mockSrv := mockapi.NewServer(data, testLogger())
+		ts := httptest.NewServer(mockSrv)
+		defer ts.Close()
+
+		client := &recordingClient{Client: apiclient.NewHTTPClient(ts.URL, ts.Client(), testLogger())}
+		renderer, _ := templates.NewEmbeddedRenderer(testLogger())
+		wf := &reviewStubWorkflow{reviewStates: map[int]gitworkflow.ReviewState{1: gitworkflow.ReviewStateOpen}}
+		rec := New(mockapi.DefaultFootprintID, client, certs.NewNoopResolver(testLogger()), renderer, wf, testLogger())
+
+		if err := rec.CheckAwaitingReviews(context.Background()); err != nil {
+			t.Fatalf("CheckAwaitingReviews error: %v", err)
+		}
+		if len(client.Updates()) != 0 {
+			t.Errorf("expected no status updates for open PR, got %+v", client.Updates())
+		}
+	})
+
+	t.Run("merged_transitions_to_syncing_repo", func(t *testing.T) {
+		data := mockapi.DefaultData("")
+		data.DeploymentTargets[0].AdminOrdinal = 1
+		data.DeploymentTargets[0].CurrentOrdinal = 1
+		data.DeploymentTargets[0].OperOrdinal = 0
+		data.DeploymentTargets[0].Status = apiclient.StatusAwaitingReview
+
+		mockSrv := mockapi.NewServer(data, testLogger())
+		ts := httptest.NewServer(mockSrv)
+		defer ts.Close()
+
+		client := &recordingClient{Client: apiclient.NewHTTPClient(ts.URL, ts.Client(), testLogger())}
+		renderer, _ := templates.NewEmbeddedRenderer(testLogger())
+		wf := &reviewStubWorkflow{reviewStates: map[int]gitworkflow.ReviewState{1: gitworkflow.ReviewStateMerged}}
+		rec := New(mockapi.DefaultFootprintID, client, certs.NewNoopResolver(testLogger()), renderer, wf, testLogger())
+
+		if err := rec.CheckAwaitingReviews(context.Background()); err != nil {
+			t.Fatalf("CheckAwaitingReviews error: %v", err)
+		}
+		got, _ := mockSrv.GetDeploymentTarget(mockapi.DefaultDeploymentTargetID)
+		if got.Status != apiclient.StatusSyncingRepo || got.CurrentOrdinal != 1 {
+			t.Errorf("target after merge = %+v, want status=syncing-repo currentOrdinal=1", got)
+		}
+		if _, queued := rec.popNext(); queued {
+			t.Errorf("expected target not to be enqueued while operOrdinal < currentOrdinal")
+		}
+	})
+
+	t.Run("rejected_without_newer_push_marks_sync_failed_without_enqueue", func(t *testing.T) {
+		data := mockapi.DefaultData("")
+		data.DeploymentTargets[0].AdminOrdinal = 1
+		data.DeploymentTargets[0].CurrentOrdinal = 1
+		data.DeploymentTargets[0].OperOrdinal = 0
+		data.DeploymentTargets[0].Status = apiclient.StatusAwaitingReview
+
+		mockSrv := mockapi.NewServer(data, testLogger())
+		ts := httptest.NewServer(mockSrv)
+		defer ts.Close()
+
+		client := &recordingClient{Client: apiclient.NewHTTPClient(ts.URL, ts.Client(), testLogger())}
+		renderer, _ := templates.NewEmbeddedRenderer(testLogger())
+		wf := &reviewStubWorkflow{reviewStates: map[int]gitworkflow.ReviewState{1: gitworkflow.ReviewStateRejected}}
+		rec := New(mockapi.DefaultFootprintID, client, certs.NewNoopResolver(testLogger()), renderer, wf, testLogger())
+
+		if err := rec.CheckAwaitingReviews(context.Background()); err != nil {
+			t.Fatalf("CheckAwaitingReviews error: %v", err)
+		}
+		got, _ := mockSrv.GetDeploymentTarget(mockapi.DefaultDeploymentTargetID)
+		if got.Status != apiclient.StatusSyncFailed || got.CurrentOrdinal != 1 {
+			t.Errorf("target after rejection = %+v, want status=sync-failed currentOrdinal=1", got)
+		}
+		if _, queued := rec.popNext(); queued {
+			t.Errorf("expected target not to be enqueued when adminOrdinal == currentOrdinal")
+		}
+	})
+
+	t.Run("rejected_with_newer_admin_ordinal_enqueues_and_reconciles", func(t *testing.T) {
+		data := mockapi.DefaultData("")
+		data.DeploymentTargets[0].AdminOrdinal = 2
+		data.DeploymentTargets[0].CurrentOrdinal = 1
+		data.DeploymentTargets[0].OperOrdinal = 0
+		data.DeploymentTargets[0].Status = apiclient.StatusAwaitingReview
+
+		mockSrv := mockapi.NewServer(data, testLogger())
+		ts := httptest.NewServer(mockSrv)
+		defer ts.Close()
+
+		client := apiclient.NewHTTPClient(ts.URL, ts.Client(), testLogger())
+		renderer, _ := templates.NewEmbeddedRenderer(testLogger())
+		wf := &reviewStubWorkflow{
+			nextStatus: apiclient.StatusAwaitingReview,
+			reviewStates: map[int]gitworkflow.ReviewState{
+				1: gitworkflow.ReviewStateRejected,
+				2: gitworkflow.ReviewStateOpen,
+			},
+		}
+		rec := New(
+			mockapi.DefaultFootprintID,
+			client,
+			certs.NewNoopResolver(testLogger()),
+			renderer,
+			wf,
+			testLogger(),
+			WithReviewPollInterval(20*time.Millisecond),
+		)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec.Run(ctx)
+		}()
+
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			got, _ := mockSrv.GetDeploymentTarget(mockapi.DefaultDeploymentTargetID)
+			if got.CurrentOrdinal == 2 && got.Status == apiclient.StatusAwaitingReview {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		cancel()
+		wg.Wait()
+
+		got, _ := mockSrv.GetDeploymentTarget(mockapi.DefaultDeploymentTargetID)
+		if got.CurrentOrdinal != 2 || got.Status != apiclient.StatusAwaitingReview {
+			t.Fatalf("final target = %+v, want currentOrdinal=2 status=awaiting-review", got)
+		}
+		if wf.applyCalls.Load() != 1 {
+			t.Errorf("apply calls = %d, want 1", wf.applyCalls.Load())
+		}
+	})
 }

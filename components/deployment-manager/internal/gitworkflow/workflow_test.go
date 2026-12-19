@@ -33,14 +33,15 @@ func TestFactory(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
 	cases := []struct {
-		input      string
-		wantName   string
-		wantStatus string
+		input           string
+		wantName        string
+		wantStatus      string
+		wantReviewCheck bool
 	}{
-		{input: "", wantName: TypeCommit, wantStatus: apiclient.StatusSyncingRepo},
-		{input: TypeCommit, wantName: TypeCommit, wantStatus: apiclient.StatusSyncingRepo},
-		{input: TypeGitHubPullRequest, wantName: TypeGitHubPullRequest, wantStatus: apiclient.StatusAwaitingReview},
-		{input: TypeGitLabMergeRequest, wantName: TypeGitLabMergeRequest, wantStatus: apiclient.StatusAwaitingReview},
+		{input: "", wantName: TypeCommit, wantStatus: apiclient.StatusSyncingRepo, wantReviewCheck: false},
+		{input: TypeCommit, wantName: TypeCommit, wantStatus: apiclient.StatusSyncingRepo, wantReviewCheck: false},
+		{input: TypeGitHubPullRequest, wantName: TypeGitHubPullRequest, wantStatus: apiclient.StatusAwaitingReview, wantReviewCheck: true},
+		{input: TypeGitLabMergeRequest, wantName: TypeGitLabMergeRequest, wantStatus: apiclient.StatusAwaitingReview, wantReviewCheck: true},
 	}
 
 	for _, tc := range cases {
@@ -53,7 +54,7 @@ func TestFactory(t *testing.T) {
 				t.Errorf("Name() = %q, want %q", wf.Name(), tc.wantName)
 			}
 
-			target := apiclient.DeploymentTarget{ID: "t1", RepositoryPath: "sites/t1"}
+			target := apiclient.DeploymentTarget{ID: "t1", RepositoryPath: "sites/t1", CurrentOrdinal: 1}
 			current, err := wf.GetCurrentState(context.Background(), target)
 			if err != nil {
 				t.Fatalf("GetCurrentState error: %v", err)
@@ -70,6 +71,20 @@ func TestFactory(t *testing.T) {
 			}
 			if res.NextStatus != tc.wantStatus {
 				t.Errorf("NextStatus = %q, want %q", res.NextStatus, tc.wantStatus)
+			}
+
+			checker, ok := wf.(ReviewStatusChecker)
+			if ok != tc.wantReviewCheck {
+				t.Fatalf("implements ReviewStatusChecker = %v, want %v", ok, tc.wantReviewCheck)
+			}
+			if ok {
+				state, err := checker.CheckReviewStatus(context.Background(), target)
+				if err != nil {
+					t.Fatalf("CheckReviewStatus error: %v", err)
+				}
+				if state != ReviewStateOpen {
+					t.Errorf("CheckReviewStatus() = %q, want %q", state, ReviewStateOpen)
+				}
 			}
 		})
 	}

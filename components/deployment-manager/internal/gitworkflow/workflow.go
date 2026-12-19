@@ -41,11 +41,26 @@ type Result struct {
 	Reference  string
 }
 
+// ReviewState describes the status of a pull/merge request for a DeploymentTarget's currentOrdinal.
+type ReviewState string
+
+const (
+	ReviewStateOpen     ReviewState = "open"
+	ReviewStateMerged   ReviewState = "merged"
+	ReviewStateRejected ReviewState = "rejected"
+)
+
 // Workflow defines how the Deployment Manager reads and writes manifests in a target Git repository.
 type Workflow interface {
 	Name() string
 	GetCurrentState(ctx context.Context, target apiclient.DeploymentTarget) (map[string][]byte, error)
 	Apply(ctx context.Context, target apiclient.DeploymentTarget, changes diff.ChangeSet) (Result, error)
+}
+
+// ReviewStatusChecker is implemented by review-gated Git workflows so the Deployment Manager
+// can periodically inspect targets in awaiting-review.
+type ReviewStatusChecker interface {
+	CheckReviewStatus(ctx context.Context, target apiclient.DeploymentTarget) (ReviewState, error)
 }
 
 // New constructs the configured Git workflow implementation from FootprintConfig.

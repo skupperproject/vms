@@ -56,3 +56,12 @@ func (w *GitHubPullRequestWorkflow) Apply(_ context.Context, target apiclient.De
 	logStubApply(w.logger, w.Name(), target, changes, apiclient.StatusAwaitingReview)
 	return Result{NextStatus: apiclient.StatusAwaitingReview}, nil
 }
+
+func (w *GitHubPullRequestWorkflow) CheckReviewStatus(_ context.Context, target apiclient.DeploymentTarget) (ReviewState, error) {
+	w.logger.Debug("checking pull request status (stub)",
+		"workflow", w.Name(),
+		"target_id", target.ID,
+		"current_ordinal", target.CurrentOrdinal,
+	)
+	return ReviewStateOpen, nil
+}

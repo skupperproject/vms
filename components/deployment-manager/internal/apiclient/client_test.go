@@ -113,6 +113,29 @@ func TestHTTPClient_GetFootprintAndTarget(t *testing.T) {
 	}
 }
 
+func TestHTTPClient_ListDeploymentTargetsFiltersByFootprint(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/v1alpha1/deploymenttargets", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode([]DeploymentTarget{
+			{ID: "dt-1", Name: "one", Footprint: "fp-a", Status: StatusAwaitingReview},
+			{ID: "dt-2", Name: "two", Footprint: "fp-b", Status: StatusAwaitingReview},
+			{ID: "dt-3", Name: "three", Footprint: "fp-a", Status: StatusUpToDate},
+		})
+	})
+
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	client := NewHTTPClient(srv.URL, srv.Client(), testLogger())
+	targets, err := client.ListDeploymentTargets(context.Background(), "fp-a")
+	if err != nil {
+		t.Fatalf("ListDeploymentTargets error: %v", err)
+	}
+	if len(targets) != 2 || targets[0].ID != "dt-1" || targets[1].ID != "dt-3" {
+		t.Errorf("unexpected targets: %+v", targets)
+	}
+}
+
 func TestHTTPClient_FetchDesiredStateFiltersAndResolvesRemoteAP(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1alpha1/networksites", func(w http.ResponseWriter, r *http.Request) {

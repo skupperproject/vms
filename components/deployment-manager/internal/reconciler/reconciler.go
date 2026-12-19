@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"time"
 
 	"github.com/skupperproject/vms/components/deployment-manager/internal/apiclient"
 	"github.com/skupperproject/vms/components/deployment-manager/internal/certs"
@@ -33,18 +34,33 @@ import (
 	"github.com/skupperproject/vms/components/deployment-manager/internal/templates"
 )
 
+// DefaultReviewPollInterval is how often the reconciler checks awaiting-review targets.
+const DefaultReviewPollInterval = 30 * time.Second
+
 // ErrShuttingDown is returned by Enqueue when the reconciler is stopping.
 var ErrShuttingDown = errors.New("reconciler is shutting down")
+
+// Option configures optional Reconciler behavior.
+type Option func(*Reconciler)
+
+// WithReviewPollInterval overrides the periodic awaiting-review tracking interval.
+// A non-positive duration disables periodic polling.
+func WithReviewPollInterval(interval time.Duration) Option {
+	return func(r *Reconciler) {
+		r.reviewPollInterval = interval
+	}
+}
 
 // Reconciler deduplicates webhook notifications per deployment target and runs the
 // desired-state fetch, cert resolution, template rendering, diff, git workflow, and status report pipeline.
 type Reconciler struct {
-	footprintID  string
-	apiClient    apiclient.Client
-	certResolver certs.Resolver
-	renderer     templates.Renderer
-	workflow     gitworkflow.Workflow
-	logger       *slog.Logger
+	footprintID        string
+	apiClient          apiclient.Client
+	certResolver       certs.Resolver
+	renderer           templates.Renderer
+	workflow           gitworkflow.Workflow
+	logger             *slog.Logger
+	reviewPollInterval time.Duration
 
 	mu     sync.Mutex
 	queue  []string
@@ -63,22 +79,30 @@ func New(
 	renderer templates.Renderer,
 	workflow gitworkflow.Workflow,
 	logger *slog.Logger,
+	opts ...Option,
 ) *Reconciler {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Reconciler{
-		footprintID:  footprintID,
-		apiClient:    apiClient,
-		certResolver: certResolver,
-		renderer:     renderer,
-		workflow:     workflow,
-		logger:       logger,
-		queued:       make(map[string]bool),
-		active:       make(map[string]bool),
-		dirty:        make(map[string]bool),
-		notify:       make(chan struct{}, 1),
+	r := &Reconciler{
+		footprintID:        footprintID,
+		apiClient:          apiClient,
+		certResolver:       certResolver,
+		renderer:           renderer,
+		workflow:           workflow,
+		logger:             logger,
+		reviewPollInterval: DefaultReviewPollInterval,
+		queued:             make(map[string]bool),
+		active:             make(map[string]bool),
+		dirty:              make(map[string]bool),
+		notify:             make(chan struct{}, 1),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(r)
+		}
+	}
+	return r
 }
 
 // Enqueue schedules targetID for reconciliation, coalescing duplicate notifications
@@ -107,7 +131,7 @@ func (r *Reconciler) Enqueue(targetID string) error {
 	return nil
 }
 
-// Run processes queued deployment targets until ctx is cancelled.
+// Run processes queued deployment targets and periodically tracks awaiting-review targets until ctx is cancelled.
 func (r *Reconciler) Run(ctx context.Context) {
 	r.logger.Info("reconciler worker started", "footprint_id", r.footprintID)
 	defer func() {
@@ -117,7 +141,24 @@ func (r *Reconciler) Run(ctx context.Context) {
 		r.logger.Info("reconciler worker stopped", "footprint_id", r.footprintID)
 	}()
 
+	var reviewTickCh <-chan time.Time
+	if _, ok := r.workflow.(gitworkflow.ReviewStatusChecker); ok && r.reviewPollInterval > 0 {
+		reviewTicker := time.NewTicker(r.reviewPollInterval)
+		defer reviewTicker.Stop()
+		reviewTickCh = reviewTicker.C
+	}
+
 	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-reviewTickCh:
+			if err := r.CheckAwaitingReviews(ctx); err != nil && ctx.Err() == nil {
+				r.logger.Error("awaiting-review tracking pass failed", "error", err)
+			}
+		default:
+		}
+
 		targetID, ok := r.popNext()
 		if ok {
 			if err := r.Reconcile(ctx, targetID); err != nil {
@@ -134,8 +175,119 @@ func (r *Reconciler) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-r.notify:
+		case <-reviewTickCh:
+			if err := r.CheckAwaitingReviews(ctx); err != nil && ctx.Err() == nil {
+				r.logger.Error("awaiting-review tracking pass failed", "error", err)
+			}
 		}
 	}
+}
+
+// CheckAwaitingReviews inspects deployment targets in awaiting-review for this footprint
+// and transitions them when their PR/MR has been merged or rejected.
+func (r *Reconciler) CheckAwaitingReviews(ctx context.Context) error {
+	checker, ok := r.workflow.(gitworkflow.ReviewStatusChecker)
+	if !ok {
+		return nil
+	}
+
+	targets, err := r.apiClient.ListDeploymentTargets(ctx, r.footprintID)
+	if err != nil {
+		return fmt.Errorf("list deployment targets for review check: %w", err)
+	}
+
+	var errs []error
+	for _, target := range targets {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if target.Status != apiclient.StatusAwaitingReview {
+			continue
+		}
+
+		state, err := checker.CheckReviewStatus(ctx, target)
+		if err != nil {
+			r.logger.Error("failed to check review status for deployment target",
+				"target_id", target.ID,
+				"target_name", target.Name,
+				"current_ordinal", target.CurrentOrdinal,
+				"error", err,
+			)
+			errs = append(errs, fmt.Errorf("check review status for target %s: %w", target.ID, err))
+			continue
+		}
+
+		switch state {
+		case gitworkflow.ReviewStateOpen:
+			r.logger.Debug("deployment target review is still open",
+				"target_id", target.ID,
+				"target_name", target.Name,
+				"current_ordinal", target.CurrentOrdinal,
+			)
+		case gitworkflow.ReviewStateMerged:
+			if err := r.apiClient.UpdateDeploymentTargetStatus(ctx, target.ID, apiclient.DeploymentTargetStatusUpdate{
+				CurrentOrdinal: target.CurrentOrdinal,
+				Status:         apiclient.StatusSyncingRepo,
+			}); err != nil {
+				r.logger.Error("failed to mark merged review target syncing-repo",
+					"target_id", target.ID,
+					"current_ordinal", target.CurrentOrdinal,
+					"error", err,
+				)
+				errs = append(errs, fmt.Errorf("mark target %s syncing-repo: %w", target.ID, err))
+				continue
+			}
+			r.logger.Info("review merged; marked deployment target syncing-repo",
+				"target_id", target.ID,
+				"target_name", target.Name,
+				"current_ordinal", target.CurrentOrdinal,
+			)
+			// If GitOps already synced currentOrdinal before the tracker polled, enqueue so convergence or next rollout proceeds.
+			if target.OperOrdinal == target.CurrentOrdinal {
+				if err := r.Enqueue(target.ID); err != nil && !errors.Is(err, ErrShuttingDown) {
+					r.logger.Error("failed to enqueue target after review merge",
+						"target_id", target.ID,
+						"error", err,
+					)
+				}
+			}
+		case gitworkflow.ReviewStateRejected:
+			if err := r.apiClient.UpdateDeploymentTargetStatus(ctx, target.ID, apiclient.DeploymentTargetStatusUpdate{
+				CurrentOrdinal: target.CurrentOrdinal,
+				Status:         apiclient.StatusSyncFailed,
+			}); err != nil {
+				r.logger.Error("failed to mark rejected review target sync-failed",
+					"target_id", target.ID,
+					"current_ordinal", target.CurrentOrdinal,
+					"error", err,
+				)
+				errs = append(errs, fmt.Errorf("mark target %s sync-failed: %w", target.ID, err))
+				continue
+			}
+			r.logger.Info("review rejected; marked deployment target sync-failed",
+				"target_id", target.ID,
+				"target_name", target.Name,
+				"current_ordinal", target.CurrentOrdinal,
+			)
+			if target.AdminOrdinal > target.CurrentOrdinal {
+				if err := r.Enqueue(target.ID); err != nil && !errors.Is(err, ErrShuttingDown) {
+					r.logger.Error("failed to enqueue target with newer adminOrdinal after review rejection",
+						"target_id", target.ID,
+						"admin_ordinal", target.AdminOrdinal,
+						"current_ordinal", target.CurrentOrdinal,
+						"error", err,
+					)
+				}
+			}
+		default:
+			r.logger.Warn("unexpected review state returned by workflow",
+				"target_id", target.ID,
+				"review_state", state,
+			)
+		}
+	}
+
+	return errors.Join(errs...)
 }
 
 // Reconcile executes a single reconciliation pass for targetID.
@@ -161,7 +313,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, targetID string) error {
 	}
 
 	if target.OperOrdinal == target.AdminOrdinal {
-		if target.Status == apiclient.StatusUpToDate && target.CurrentOrdinal == target.AdminOrdinal {
+		if target.Status == apiclient.StatusUpToDate {
 			r.logger.Info("deployment target is already up-to-date; skipping reconciliation",
 				"target_id", target.ID,
 				"ordinal", target.AdminOrdinal,
@@ -182,24 +334,55 @@ func (r *Reconciler) Reconcile(ctx context.Context, targetID string) error {
 		return nil
 	}
 
-	if target.CurrentOrdinal == target.AdminOrdinal {
-		r.logger.Info("deployment target admin ordinal already processed; skipping reconciliation",
+	if target.AdminOrdinal < target.OperOrdinal {
+		r.logger.Warn("unexpected ordinal state: adminOrdinal is less than operOrdinal; skipping reconciliation",
 			"target_id", target.ID,
 			"target_name", target.Name,
-			"ordinal", target.AdminOrdinal,
+			"admin_ordinal", target.AdminOrdinal,
+			"current_ordinal", target.CurrentOrdinal,
+			"oper_ordinal", target.OperOrdinal,
 			"status", target.Status,
 		)
 		return nil
 	}
 
-	// Keep currentOrdinal unchanged while updating-repo is in flight so a crash before completion can re-run.
-	if target.Status != apiclient.StatusUpdatingRepo {
+	// At this point adminOrdinal > operOrdinal. Serialize rollouts per target, allowing crash recovery from updating-repo.
+	readyForNext := (isTerminalOrInitialStatus(target.Status) || target.CurrentOrdinal == target.OperOrdinal) &&
+		target.CurrentOrdinal < target.AdminOrdinal
+	dmRecovery := target.Status == apiclient.StatusUpdatingRepo &&
+		target.CurrentOrdinal > target.OperOrdinal
+
+	if !readyForNext && !dmRecovery {
+		r.logger.Info("deployment target not eligible for reconciliation; skipping",
+			"target_id", target.ID,
+			"target_name", target.Name,
+			"admin_ordinal", target.AdminOrdinal,
+			"current_ordinal", target.CurrentOrdinal,
+			"oper_ordinal", target.OperOrdinal,
+			"status", target.Status,
+		)
+		return nil
+	}
+
+	if dmRecovery {
+		r.logger.Info("recovering interrupted deployment target reconciliation",
+			"target_id", target.ID,
+			"target_name", target.Name,
+			"admin_ordinal", target.AdminOrdinal,
+			"current_ordinal", target.CurrentOrdinal,
+			"oper_ordinal", target.OperOrdinal,
+		)
+	}
+
+	if target.Status != apiclient.StatusUpdatingRepo || target.CurrentOrdinal != target.AdminOrdinal {
 		if err := r.apiClient.UpdateDeploymentTargetStatus(ctx, target.ID, apiclient.DeploymentTargetStatusUpdate{
-			CurrentOrdinal: target.CurrentOrdinal,
+			CurrentOrdinal: target.AdminOrdinal,
 			Status:         apiclient.StatusUpdatingRepo,
 		}); err != nil {
 			return fmt.Errorf("mark deployment target updating-repo: %w", err)
 		}
+		target.CurrentOrdinal = target.AdminOrdinal
+		target.Status = apiclient.StatusUpdatingRepo
 	}
 
 	desiredState, err := r.apiClient.FetchDesiredState(ctx, target)
@@ -317,6 +500,15 @@ func (r *Reconciler) finishActive(ctx context.Context, targetID string) {
 			r.queue = append(r.queue, targetID)
 			r.signal()
 		}
+	}
+}
+
+func isTerminalOrInitialStatus(status string) bool {
+	switch status {
+	case apiclient.StatusUpToDate, apiclient.StatusSyncFailed, apiclient.StatusNeverConfigured:
+		return true
+	default:
+		return false
 	}
 }
 

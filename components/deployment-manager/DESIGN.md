@@ -168,62 +168,83 @@ Webhook requests are decoupled from reconciliation execution through an in-memor
 
 Rollout progress is coordinated through three monotonically increasing ordinals with strict **single-writer ownership**:
 
-| Field            | JSON Key         | Owner                 | Semantics                                                                                                                                                                                    |
-| ---------------- | ---------------- | --------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `AdminOrdinal`   | `adminordinal`   | `api-server` (`push`) | Desired configuration ordinal. Incremented on each push (which clears `pendingchanges`).                                                                                                     |
-| `CurrentOrdinal` | `currentordinal` | `deployment-manager`  | Latest ordinal processed/attempted by Deployment Manager. Held unchanged while `updating-repo` is in flight; advances to `adminOrdinal` when reconciliation concludes (succeeded or failed). |
-| `OperOrdinal`    | `operordinal`    | In-namespace monitor  | Latest ordinal actually deployed in the target Kubernetes cluster/namespace after GitOps sync.                                                                                               |
+| Field            | JSON Key         | Owner                 | Semantics                                                                                                                                                                                                                          |
+| ---------------- | ---------------- | --------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `AdminOrdinal`   | `adminordinal`   | `api-server` (`push`) | Desired configuration ordinal. Incremented on each push (which clears `pendingchanges`).                                                                                                                                           |
+| `CurrentOrdinal` | `currentordinal` | `deployment-manager`  | Ordinal currently being reconciled or last attempted by Deployment Manager. Set to `adminOrdinal` when entering `updating-repo`, serializing rollouts per target until `operOrdinal` catches up or a failed ordinal is superseded. |
+| `OperOrdinal`    | `operordinal`    | In-namespace monitor  | Latest ordinal actually deployed in the target Kubernetes cluster/namespace after GitOps sync.                                                                                                                                     |
 
 Lifecycle statuses owned by the Deployment Manager:
 
-| Status             | Terminal | Meaning                                                                                                                        |
-| ------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `never-configured` | No       | Initial state before any configuration has been pushed or reconciled.                                                          |
-| `updating-repo`    | No       | Reconciliation is actively running for a new `adminOrdinal`.                                                                   |
-| `awaiting-review`  | No       | Manifests were submitted via a review-gated workflow (GitHub PR / GitLab MR) and await merge.                                  |
-| `syncing-repo`     | No       | Manifests are in the target branch (`currentOrdinal == adminOrdinal`); awaiting external GitOps sync to advance `operOrdinal`. |
-| `up-to-date`       | Yes      | Cluster has converged (`operOrdinal == adminOrdinal`). No further work until the next push.                                    |
-| `sync-failed`      | Yes      | Terminal failure for the current `adminOrdinal`. No further automated retries until a new push increments `adminOrdinal`.      |
+| Status             | Terminal | Meaning                                                                                                                                                       |
+| ------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `never-configured` | No       | Initial state before any configuration has been pushed or reconciled.                                                                                         |
+| `updating-repo`    | No       | Reconciliation is actively running for `currentOrdinal` (set to `adminOrdinal` on entry).                                                                     |
+| `awaiting-review`  | No       | Manifests for `currentOrdinal` were submitted via a review-gated workflow (GitHub PR / GitLab MR) and await merge; tracked periodically by the DM.            |
+| `syncing-repo`     | No       | Manifests for `currentOrdinal` are in the target branch; awaiting external GitOps sync to advance `operOrdinal`.                                              |
+| `up-to-date`       | Yes      | Cluster has converged (`operOrdinal == adminOrdinal`). No further work until the next push.                                                                   |
+| `sync-failed`      | Yes      | Terminal failure for `currentOrdinal` (reconciliation error or rejected/closed PR/MR). No further automated retries until a new push advances `adminOrdinal`. |
 
 #### Step-by-Step Reconciliation Pipeline
 
 ```mermaid
 flowchart TD
-    START(["Dequeue targetID"]) --> GET["1. GET DeploymentTarget\nVerify target.Footprint == footprintID"]
-    GET --> CHECK0{"adminOrdinal == 0?"}
-    CHECK0 -- Yes --> SKIP0(["Skip (not pushed yet)"])
-    CHECK0 -- No --> CHECK_OPER{"operOrdinal == adminOrdinal?"}
-    CHECK_OPER -- Yes --> CHECK_UP{"status == up-to-date AND\ncurrentOrdinal == adminOrdinal?"}
-    CHECK_UP -- Yes --> SKIP1(["Skip (already up-to-date)"])
-    CHECK_UP -- No --> MARK_UP["PUT status=up-to-date,\ncurrentOrdinal=adminOrdinal"] --> DONE_UP(["Done"])
-    CHECK_OPER -- No --> CHECK_CURR{"currentOrdinal == adminOrdinal?"}
-    CHECK_CURR -- Yes --> SKIP2(["Skip (already processed:\nawaiting-review / syncing-repo / sync-failed)"])
-    CHECK_CURR -- No --> MARK_UPD["2. PUT status=updating-repo\n(keep currentOrdinal unchanged)"]
-    MARK_UPD --> FETCH["3. FetchDesiredState\n(Sites, AccessPoints, Links, RemoteAPs)"]
-    FETCH --> CERTS["4. CertResolver.Resolve"]
-    CERTS --> RENDER["5. TemplateRenderer.Render"]
-    RENDER --> CUR_GIT["6. GitWorkflow.GetCurrentState"]
-    CUR_GIT --> DIFF["7. diff.Compute(current, desired)"]
-    DIFF --> EMPTY{"ChangeSet empty?"}
-    EMPTY -- Yes --> MARK_SYNC["PUT status=syncing-repo,\ncurrentOrdinal=adminOrdinal"] --> DONE_EMPTY(["Done"])
-    EMPTY -- No --> APPLY["8. GitWorkflow.Apply"]
-    APPLY --> MARK_NEXT["9. PUT status=result.NextStatus,\ncurrentOrdinal=adminOrdinal"] --> DONE(["Done"])
+    subgraph RECON_GATE["Webhook / Reconciliation Flow"]
+        START(["Target dequeued (dt)"]) --> CHECK_ZERO{"adminOrdinal == 0?"}
+        CHECK_ZERO -- Yes --> SKIP_ZERO(["Skip (not pushed yet)"])
+        CHECK_ZERO -- No --> CHECK_OPER{"operOrdinal == adminOrdinal?"}
 
-    FETCH -. error .-> FAIL["reportSyncFailed:\nIf ctx not cancelled, PUT status=sync-failed,\ncurrentOrdinal=adminOrdinal"]
-    CERTS -. error .-> FAIL
-    RENDER -. error .-> FAIL
-    CUR_GIT -. error .-> FAIL
-    APPLY -. error .-> FAIL
+        CHECK_OPER -- Yes --> CHECK_UP{"dt.status == 'up-to-date'?"}
+        CHECK_UP -- Yes --> SKIP_UP(["Skip (already up-to-date)"])
+        CHECK_UP -- No --> MARK_UP["Update dt.status = 'up-to-date'"] --> DONE_UP(["Done"])
+
+        CHECK_OPER -- No --> CHECK_ANOMALY{"adminOrdinal < operOrdinal?"}
+        CHECK_ANOMALY -- Yes --> LOG_ANOMALY(["Log unexpected condition & skip"])
+
+        CHECK_ANOMALY -- "No (adminOrdinal > operOrdinal)" --> CHECK_READY{"(dt.status in ['up-to-date', 'sync-failed', 'never-configured']\nOR currentOrdinal == operOrdinal)\nAND currentOrdinal < adminOrdinal?"}
+        CHECK_READY -- Yes --> BEGIN_RECON
+        CHECK_READY -- No --> CHECK_RECOVER{"dt.status == 'updating-repo'\nAND currentOrdinal > operOrdinal?"}
+        CHECK_RECOVER -- "Yes (DM recovery)" --> BEGIN_RECON
+        CHECK_RECOVER -- No --> NOOP(["Nothing to do (skip)"])
+
+        subgraph PIPELINE["Reconciliation Pipeline"]
+            BEGIN_RECON["Set dt.currentOrdinal = adminOrdinal\nSet dt.status = 'updating-repo'"] --> FETCH["Retrieve desired state\nfor adminOrdinal"]
+            FETCH --> RENDER["Render templates"]
+            RENDER --> PUSH_GIT["Execute Git workflow"]
+            PUSH_GIT --> GIT_OK{"Succeeded?"}
+            GIT_OK -- "Yes (direct commit)" --> SET_SYNC["Set dt.status = 'syncing-repo'"] --> PIPE_DONE(["Done"])
+            GIT_OK -- "Yes (review workflow)" --> SET_REVIEW["Set dt.status = 'awaiting-review'"] --> PIPE_DONE
+            GIT_OK -- No --> SET_FAILED["Set dt.status = 'sync-failed'"] --> PIPE_DONE
+
+            FETCH -. error .-> SET_FAILED
+            RENDER -. error .-> SET_FAILED
+        end
+    end
+
+    subgraph REVIEW_TRACKER["Periodic Tracker (Targets in 'awaiting-review')"]
+        POLL(["Periodic tick:\nInspect PR/MR for currentOrdinal"]) --> PR_STATE{"PR/MR state?"}
+        PR_STATE -- "Open" --> KEEP_WAIT(["Keep 'awaiting-review'"])
+        PR_STATE -- "Merged" --> PR_MERGED["Set dt.status = 'syncing-repo'\n(for currentOrdinal)"] --> WAIT_GITOPS(["Done (wait for operOrdinal)"])
+        PR_STATE -- "Rejected / Closed" --> PR_REJECTED["Set dt.status = 'sync-failed'\n(for currentOrdinal)"] --> CHECK_QUEUED{"adminOrdinal > currentOrdinal?"}
+        CHECK_QUEUED -- Yes --> ENQUEUE["Enqueue target (dedup)"]
+        CHECK_QUEUED -- No --> TRACKER_DONE(["Done"])
+    end
+
+    ENQUEUE -. triggers .-> START
 ```
 
 Detailed stage behavior:
 
 1. **Fetch & validate `DeploymentTarget`**: Calls `GET /api/v1alpha1/deploymenttargets/{id}` and verifies `target.Footprint == r.footprintID`. Targets belonging to a different Footprint are rejected with an error.
 2. **Ordinal & status gating**:
-    - `adminOrdinal == 0`: Skipped (nothing pushed yet).
-    - `operOrdinal == adminOrdinal`: If already `up-to-date` at `currentOrdinal == adminOrdinal`, skipped; otherwise reports `currentOrdinal = adminOrdinal, status = "up-to-date"` without touching Git.
-    - `currentOrdinal == adminOrdinal`: Skipped because this ordinal has already been processed (either waiting in `awaiting-review`/`syncing-repo`, or halted in `sync-failed`).
-3. **Enter `updating-repo` (crash-safe transition)**: Updates `status` to `updating-repo` while preserving the previous `currentOrdinal`. If the Deployment Manager crashes mid-reconciliation, `currentOrdinal < adminOrdinal` remains true so the next run automatically re-attempts the ordinal.
+    - `adminOrdinal == 0`: Skipped (nothing pushed yet; avoids marking an unconfigured target `up-to-date`).
+    - `operOrdinal == adminOrdinal`: If `status == "up-to-date"`, skipped; otherwise updates `status = "up-to-date"` without touching Git.
+    - `adminOrdinal < operOrdinal`: Logs an unexpected condition and skips reconciliation.
+    - Otherwise (`adminOrdinal > operOrdinal`), starts reconciliation if either of the following holds:
+        - **Ready for next rollout**: `(status in ("up-to-date", "sync-failed", "never-configured") OR currentOrdinal == operOrdinal) AND currentOrdinal < adminOrdinal`. This handles the initial push (`never-configured`), subsequent pushes after convergence (`up-to-date`), retries after a new push supersedes a failed ordinal (`sync-failed`), and queued pushes once an earlier `syncing-repo` rollout finishes syncing (`currentOrdinal == operOrdinal`).
+        - **DM crash recovery**: `status == "updating-repo" AND currentOrdinal > operOrdinal`. Resumes reconciliation if the Deployment Manager restarted after entering `updating-repo`.
+    - Otherwise (for example, an in-flight rollout is still in `syncing-repo` or `awaiting-review` with `currentOrdinal > operOrdinal`, or a duplicate webhook arrives for a `sync-failed` ordinal where `currentOrdinal == adminOrdinal`), nothing is done.
+3. **Enter `updating-repo`**: Updates `currentOrdinal = target.AdminOrdinal` and `status = "updating-repo"` up front. Advancing `currentOrdinal` immediately records the active rollout ordinal (preventing overlapping rollouts), while the `updating-repo` recovery rule ensures a mid-run crash can still be resumed on restart.
 4. **Fetch desired state (`APIClient.FetchDesiredState`)**:
     - Retrieves `NetworkSite`s referencing `target.ID` (`0..N` sites). If none exist, returns an empty site list so any stale manifests in Git can be deleted.
     - Retrieves `NetworkAccessPoint`s belonging to each site, outgoing `NetworkLink`s where `connectingsite == site.ID`, and resolves each link's remote `NetworkAccessPoint` (`hostname`, `port`) for template rendering.
@@ -236,12 +257,20 @@ Detailed stage behavior:
 7. **Read current Git state**: Invokes `workflow.GetCurrentState(ctx, target)` to obtain the current file map for `target.RepositoryPath`.
 8. **Compute deterministic diff (`diff.Compute`)**:
     - Compares `currentFiles` and `desiredFiles` byte-for-byte, producing a `diff.ChangeSet` with lexicographically sorted `Added`, `Updated`, and `Deleted` slices.
-    - If `changes.IsEmpty()`, skips `workflow.Apply` and reports `currentOrdinal = adminOrdinal, status = "syncing-repo"`.
+    - If `changes.IsEmpty()`, skips `workflow.Apply` and updates `status = "syncing-repo"` (with `currentOrdinal` already set to `adminOrdinal`).
 9. **Apply Git workflow**: Invokes `workflow.Apply(ctx, target, changes)`, which returns a `gitworkflow.Result{NextStatus, Reference}`.
-10. **Report final status**: Calls `PUT /api/v1alpha1/deploymenttargets/{id}` with `currentOrdinal = target.AdminOrdinal` and `status = nextStatus` (defaulting to `syncing-repo` if `NextStatus` is empty).
+10. **Report final status**: Calls `PUT /api/v1alpha1/deploymenttargets/{id}` with `currentOrdinal = target.AdminOrdinal` and `status = nextStatus` (`syncing-repo` for direct commits, `awaiting-review` for PR/MR workflows; defaulting to `syncing-repo` if `NextStatus` is empty).
 11. **Error handling (`reportSyncFailed`)**:
-    - If steps 4–9 fail and the failure was **not** caused by context cancellation/shutdown (`ctx.Err() == nil`), the reconciler reports `currentOrdinal = target.AdminOrdinal, status = "sync-failed"`.
-    - Advancing `currentOrdinal` on terminal failure ensures duplicate webhooks for the failed ordinal are skipped, while a subsequent `push` increments `adminOrdinal` (`currentOrdinal < adminOrdinal`) and naturally restarts reconciliation without `api-server` needing to reset `status`.
+    - If steps 4–9 fail and the failure was **not** caused by context cancellation/shutdown (`ctx.Err() == nil`), the reconciler updates `status = "sync-failed"` (keeping `currentOrdinal = target.AdminOrdinal`).
+    - Because `currentOrdinal == adminOrdinal`, duplicate webhooks for the failed ordinal are skipped, while a subsequent `push` increments `adminOrdinal` (`currentOrdinal < adminOrdinal`) and naturally restarts reconciliation without `api-server` needing to reset `status`.
+
+#### Periodic Tracking of `awaiting-review` Targets
+
+Because review-gated workflows (`github-pull-request` and `gitlab-merge-request`) pause rollouts in `awaiting-review`, the Deployment Manager periodically inspects targets in `awaiting-review` to track the Pull Request / Merge Request associated with `currentOrdinal`:
+
+- **Open**: Keeps `status = "awaiting-review"` and waits for the next check.
+- **Merged**: Updates `status = "syncing-repo"` for `currentOrdinal`, allowing external GitOps synchronization to apply the merged changes and advance `operOrdinal`.
+- **Rejected / Closed without merge**: Updates `status = "sync-failed"` for `currentOrdinal`. If `adminOrdinal > currentOrdinal` (a newer push was already requested while the PR/MR was under review), the tracker immediately enqueues the target into the deduplicating workqueue so reconciliation of the newer `adminOrdinal` begins without waiting for another push.
 
 ---
 
@@ -418,7 +447,7 @@ The following work items remain to transition Deployment Manager from Phase 1 in
     - Define the Footprint `config` schema for Git repositories (repository URL, base branch, commit author, PR/MR title/body templates, reviewer/label configuration, and credential references).
     - Implement concrete `GetCurrentState` and `Apply` logic for `commit`, `github-pull-request`, and `gitlab-merge-request` (evaluating pure-Go `go-git` + GitHub/GitLab APIs versus shelling out to `git` with a `ubi-minimal` container base).
     - Add secure repository authentication (Kubernetes Secrets, SSH keys, Personal Access Tokens, or GitHub Apps).
-    - Handle review-gated lifecycle transitions: updating an existing open PR/MR when a newer `adminOrdinal` is pushed, and reacting to PR/MR merge or close events to transition status from `awaiting-review` to `syncing-repo` (or `sync-failed`).
+    - Implement periodic tracking of `awaiting-review` targets to detect PR/MR merges (`awaiting-review` → `syncing-repo`) and rejections/closures (`awaiting-review` → `sync-failed`, enqueuing the target via the deduplicating queue when `adminOrdinal > currentOrdinal`).
 
 2. **Implement Pluggable Certificate Management (`internal/certs`)**
     - Define the Footprint `config` schema and factory for selecting and configuring a `certs.Resolver` provider per Footprint.

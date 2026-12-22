@@ -163,13 +163,15 @@ docker build -f Containerfile --target vms-deployment-manager .
 
 ### Testing with the Mock Server
 
-A standalone in-memory **mock `api-server`** (`cmd/mock-api-server`) is included for local end-to-end testing without PostgreSQL. It seeds a ready-to-use topology (1 Footprint, 1 DeploymentTarget, 2 NetworkSites `west`/`east`, 1 AccessPoint, and 1 Link) and also accepts custom JSON fixtures via `-data <file.json>`.
+A standalone in-memory **mock `api-server`** (`cmd/mock-api-server`) is included for local end-to-end testing without PostgreSQL. It seeds a ready-to-use topology (1 Footprint, 1 DeploymentTarget, 2 NetworkSites `west`/`east`, 1 AccessPoint, and 1 Link), supports `-git-workflow` (`commit`, `github-pull-request`, `gitlab-merge-request`) or custom JSON fixtures via `-data <file.json>`, and automatically fires the DM webhook on both `/push` and `operordinal` updates.
 
 **1. Start the mock `api-server` (Terminal 1):**
 
 ```bash
 cd components/deployment-manager
 make run-mock-api
+# Or test a review-gated workflow:
+# go run ./cmd/mock-api-server -git-workflow github-pull-request -log-level debug
 ```
 
 **2. Start the Deployment Manager (Terminal 2):**
@@ -182,21 +184,27 @@ LOG_LEVEL=debug \
 go run ./cmd/deployment-manager
 ```
 
-**3. Trigger a push and observe convergence (Terminal 3):**
+**3. Exercise serialized rollouts and convergence (Terminal 3):**
 
 ```bash
-# Trigger a push (increments adminordinal and fires the DM webhook)
+# Trigger a push (increments adminordinal to 2 and fires the DM webhook)
 curl -s -X PUT http://127.0.0.1:8086/api/v1alpha1/deploymenttargets/22222222-2222-2222-2222-222222222222/push
 
-# Check updated state (status: "syncing-repo", currentordinal == adminordinal == 2)
+# Check updated state (status: "syncing-repo", currentordinal: 2, adminordinal: 2, operordinal: 0)
 curl -s http://127.0.0.1:8086/api/v1alpha1/deploymenttargets/22222222-2222-2222-2222-222222222222
 
-# Simulate cluster convergence (operordinal = 2) and re-notify webhook
+# Push again while ordinal 2 is still syncing (adminordinal becomes 3; DM waits because operordinal < currentordinal)
+curl -s -X PUT http://127.0.0.1:8086/api/v1alpha1/deploymenttargets/22222222-2222-2222-2222-222222222222/push
+curl -s http://127.0.0.1:8086/api/v1alpha1/deploymenttargets/22222222-2222-2222-2222-222222222222
+
+# Simulate monitor reporting operordinal=2 (auto-fires DM webhook -> DM starts rollout 3: currentordinal=3, syncing-repo)
 curl -s -X PUT http://127.0.0.1:8086/api/v1alpha1/deploymenttargets/22222222-2222-2222-2222-222222222222 \
   -H "Content-Type: application/json" -d '{"operordinal": 2}'
-curl -s -X PUT http://127.0.0.1:8085/api/v1/webhooks/22222222-2222-2222-2222-222222222222
+curl -s http://127.0.0.1:8086/api/v1alpha1/deploymenttargets/22222222-2222-2222-2222-222222222222
 
-# Confirm status transitioned to "up-to-date"
+# Simulate monitor reporting operordinal=3 (auto-fires DM webhook -> status transitions to "up-to-date")
+curl -s -X PUT http://127.0.0.1:8086/api/v1alpha1/deploymenttargets/22222222-2222-2222-2222-222222222222 \
+  -H "Content-Type: application/json" -d '{"operordinal": 3}'
 curl -s http://127.0.0.1:8086/api/v1alpha1/deploymenttargets/22222222-2222-2222-2222-222222222222
 ```
 

@@ -188,3 +188,66 @@ func TestMockServer_UpdateStatusValidationAndOperOrdinal(t *testing.T) {
 		t.Fatalf("invalid status code = %d, want 400", badResp.StatusCode)
 	}
 }
+
+func TestMockServer_OperOrdinalUpdateNotifiesWebhookOnlyWhenChanged(t *testing.T) {
+	var webhookCalls atomic.Int32
+	webhookSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && r.URL.Path == "/api/v1/webhooks/"+DefaultDeploymentTargetID {
+			webhookCalls.Add(1)
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer webhookSrv.Close()
+
+	mockSrv := NewServer(DefaultData(webhookSrv.URL), discardLogger())
+	ts := httptest.NewServer(mockSrv)
+	defer ts.Close()
+
+	client := apiclient.NewHTTPClient(ts.URL, ts.Client(), discardLogger())
+
+	// DM updating currentordinal/status must not trigger a webhook feedback loop.
+	if err := client.UpdateDeploymentTargetStatus(context.Background(), DefaultDeploymentTargetID, apiclient.DeploymentTargetStatusUpdate{
+		CurrentOrdinal: 1,
+		Status:         apiclient.StatusSyncingRepo,
+	}); err != nil {
+		t.Fatalf("UpdateDeploymentTargetStatus error: %v", err)
+	}
+	if webhookCalls.Load() != 0 {
+		t.Fatalf("webhook calls after status update = %d, want 0", webhookCalls.Load())
+	}
+
+	// Monitor updating operordinal to a new value fires the webhook.
+	putOper := func(body string) {
+		t.Helper()
+		req, err := http.NewRequest(
+			http.MethodPut,
+			ts.URL+"/api/v1alpha1/deploymenttargets/"+DefaultDeploymentTargetID,
+			bytes.NewBufferString(body),
+		)
+		if err != nil {
+			t.Fatalf("build request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("put request: %v", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+	}
+
+	putOper(`{"operordinal":1}`)
+	if webhookCalls.Load() != 1 {
+		t.Fatalf("webhook calls after operordinal change = %d, want 1", webhookCalls.Load())
+	}
+
+	// Reporting the same operordinal again does not fire a redundant webhook.
+	putOper(`{"operordinal":1}`)
+	if webhookCalls.Load() != 1 {
+		t.Fatalf("webhook calls after duplicate operordinal = %d, want 1", webhookCalls.Load())
+	}
+}

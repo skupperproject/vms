@@ -283,10 +283,16 @@ func (s *Server) handleUpdateDeploymentTarget(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	var (
+		updated    apiclient.DeploymentTarget
+		found      bool
+		webhookURL string
+	)
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	for i := range s.data.DeploymentTargets {
 		if s.data.DeploymentTargets[i].ID == id {
+			prevOperOrdinal := s.data.DeploymentTargets[i].OperOrdinal
 			if update.CurrentOrdinal != nil {
 				s.data.DeploymentTargets[i].CurrentOrdinal = *update.CurrentOrdinal
 			}
@@ -296,18 +302,38 @@ func (s *Server) handleUpdateDeploymentTarget(w http.ResponseWriter, r *http.Req
 			if update.Status != "" {
 				s.data.DeploymentTargets[i].Status = update.Status
 			}
-			updated := s.data.DeploymentTargets[i]
-			s.logger.Info("mock api-server updated deployment target",
-				"target_id", id,
-				"current_ordinal", updated.CurrentOrdinal,
-				"oper_ordinal", updated.OperOrdinal,
-				"status", updated.Status,
-			)
-			writeJSON(w, http.StatusOK, updated)
-			return
+			updated = s.data.DeploymentTargets[i]
+			found = true
+			if update.OperOrdinal != nil && updated.OperOrdinal != prevOperOrdinal {
+				webhookURL = s.webhookURLForFootprintLocked(updated.Footprint, id)
+			}
+			break
 		}
 	}
-	writeError(w, http.StatusNotFound, fmt.Sprintf("Deployment target not found: %s", id))
+	s.mu.Unlock()
+
+	if !found {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("Deployment target not found: %s", id))
+		return
+	}
+
+	s.logger.Info("mock api-server updated deployment target",
+		"target_id", id,
+		"current_ordinal", updated.CurrentOrdinal,
+		"oper_ordinal", updated.OperOrdinal,
+		"status", updated.Status,
+	)
+
+	if webhookURL != "" {
+		if err := s.notifyWebhook(r.Context(), webhookURL); err != nil {
+			s.logger.Warn("failed to notify deployment manager webhook after operordinal update",
+				"webhook_url", webhookURL,
+				"error", err,
+			)
+		}
+	}
+
+	writeJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) handlePushDeploymentTarget(w http.ResponseWriter, r *http.Request) {
@@ -324,12 +350,7 @@ func (s *Server) handlePushDeploymentTarget(w http.ResponseWriter, r *http.Reque
 			s.data.DeploymentTargets[i].PendingChanges = false
 			updated = s.data.DeploymentTargets[i]
 			found = true
-			for _, fp := range s.data.Footprints {
-				if fp.ID == updated.Footprint && fp.APIURL != "" {
-					webhookURL = strings.TrimRight(fp.APIURL, "/") + "/api/v1/webhooks/" + url.PathEscape(id)
-					break
-				}
-			}
+			webhookURL = s.webhookURLForFootprintLocked(updated.Footprint, id)
 			break
 		}
 	}
@@ -365,6 +386,15 @@ func (s *Server) handlePushDeploymentTarget(w http.ResponseWriter, r *http.Reque
 	}
 
 	writeJSON(w, http.StatusOK, respPayload)
+}
+
+func (s *Server) webhookURLForFootprintLocked(footprintID, targetID string) string {
+	for _, fp := range s.data.Footprints {
+		if fp.ID == footprintID && fp.APIURL != "" {
+			return strings.TrimRight(fp.APIURL, "/") + "/api/v1/webhooks/" + url.PathEscape(targetID)
+		}
+	}
+	return ""
 }
 
 func (s *Server) notifyWebhook(ctx context.Context, webhookURL string) error {

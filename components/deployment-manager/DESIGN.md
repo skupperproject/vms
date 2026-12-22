@@ -382,12 +382,13 @@ When started without `-data`, the mock server seeds a default topology using det
 
 #### Mock Server Flags & Environment Variables
 
-| CLI Flag       | Environment Variable   | Default                 | Description                                                                                                                                |
-| -------------- | ---------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `-addr`        | `MOCK_API_LISTEN_ADDR` | `:8086`                 | HTTP listen address for mock `api-server`                                                                                                  |
-| `-webhook-url` | `MOCK_DM_WEBHOOK_URL`  | `http://127.0.0.1:8085` | Base URL of Deployment Manager used by `/push` to fire webhooks                                                                            |
-| `-data`        | —                      | _(built-in)_            | Optional path to a JSON fixture file defining `footprints`, `deploymenttargets`, `networksites`, `networkaccesspoints`, and `networklinks` |
-| `-log-level`   | `LOG_LEVEL`            | `info`                  | Log level (`debug`, `info`, `warn`, `error`)                                                                                               |
+| CLI Flag        | Environment Variable   | Default                 | Description                                                                                                                                   |
+| --------------- | ---------------------- | ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `-addr`         | `MOCK_API_LISTEN_ADDR` | `:8086`                 | HTTP listen address for mock `api-server`                                                                                                     |
+| `-webhook-url`  | `MOCK_DM_WEBHOOK_URL`  | `http://127.0.0.1:8085` | Base URL of Deployment Manager used to fire webhooks on `/push` and `operordinal` updates                                                     |
+| `-git-workflow` | `MOCK_GIT_WORKFLOW`    | `commit`                | Git workflow for the built-in seeded Footprint (`commit`, `github-pull-request`, or `gitlab-merge-request`); ignored when `-data` is provided |
+| `-data`         | —                      | _(built-in)_            | Optional path to a JSON fixture file defining `footprints`, `deploymenttargets`, `networksites`, `networkaccesspoints`, and `networklinks`    |
+| `-log-level`    | `LOG_LEVEL`            | `info`                  | Log level (`debug`, `info`, `warn`, `error`)                                                                                                  |
 
 #### End-to-End Local Walkthrough
 
@@ -408,30 +409,48 @@ LOG_LEVEL=debug \
 go run ./cmd/deployment-manager
 ```
 
-**Terminal 3 — Exercise probes, push workflow, and convergence:**
+**Terminal 3 — Exercise probes, serialized rollouts, and convergence:**
 
 ```bash
 # 1. Verify Deployment Manager health and readiness
 curl -s http://127.0.0.1:8085/healthz
 curl -s http://127.0.0.1:8085/readyz
 
-# 2. Trigger a push on the mock api-server (increments adminordinal and fires PUT /api/v1/webhooks/{id})
+# 2. Trigger a push (increments adminordinal to 2 and fires PUT /api/v1/webhooks/{id})
 curl -s -X PUT http://127.0.0.1:8086/api/v1alpha1/deploymenttargets/22222222-2222-2222-2222-222222222222/push
 
-# 3. Inspect updated DeploymentTarget state (status should be "syncing-repo", currentordinal == adminordinal == 2)
+# 3. Inspect updated DeploymentTarget state (status: "syncing-repo", currentordinal: 2, adminordinal: 2, operordinal: 0)
 curl -s http://127.0.0.1:8086/api/v1alpha1/deploymenttargets/22222222-2222-2222-2222-222222222222
 
-# 4. Simulate the in-namespace monitor reporting operordinal=2, then trigger the webhook
+# 4. Trigger a second push while ordinal 2 is still syncing (adminordinal becomes 3)
+#    DM skips reconciliation because currentordinal (2) > operordinal (0)
+curl -s -X PUT http://127.0.0.1:8086/api/v1alpha1/deploymenttargets/22222222-2222-2222-2222-222222222222/push
+curl -s http://127.0.0.1:8086/api/v1alpha1/deploymenttargets/22222222-2222-2222-2222-222222222222
+
+# 5. Simulate the in-namespace monitor reporting operordinal=2
+#    mock-api-server automatically fires the DM webhook; DM sees currentordinal == operordinal < adminordinal
+#    and reconciles ordinal 3 (currentordinal: 3, status: "syncing-repo")
 curl -s -X PUT http://127.0.0.1:8086/api/v1alpha1/deploymenttargets/22222222-2222-2222-2222-222222222222 \
   -H "Content-Type: application/json" \
   -d '{"operordinal": 2}'
-curl -s -X PUT http://127.0.0.1:8085/api/v1/webhooks/22222222-2222-2222-2222-222222222222
+curl -s http://127.0.0.1:8086/api/v1alpha1/deploymenttargets/22222222-2222-2222-2222-222222222222
 
-# 5. Confirm convergence (status is now "up-to-date")
+# 6. Simulate the monitor reporting operordinal=3 -> DM automatically marks status "up-to-date"
+curl -s -X PUT http://127.0.0.1:8086/api/v1alpha1/deploymenttargets/22222222-2222-2222-2222-222222222222 \
+  -H "Content-Type: application/json" \
+  -d '{"operordinal": 3}'
 curl -s http://127.0.0.1:8086/api/v1alpha1/deploymenttargets/22222222-2222-2222-2222-222222222222
 ```
 
-To test review-gated workflows (such as `github-pull-request` or `gitlab-merge-request`) or custom topologies, pass a JSON fixture file via `-data`:
+To test review-gated workflows (`github-pull-request` or `gitlab-merge-request`) with the built-in topology, pass `-git-workflow` (or `MOCK_GIT_WORKFLOW`):
+
+```bash
+go run ./cmd/mock-api-server -git-workflow github-pull-request -log-level debug
+```
+
+Because the Phase 1 PR/MR workflows are stubs whose periodic `CheckReviewStatus` returns `open`, you can simulate a PR merge or rejection via `PUT /api/v1alpha1/deploymenttargets/{id}` (`{"status": "syncing-repo"}` or `{"status": "sync-failed"}`), or simulate DM crash recovery by setting `{"status": "updating-repo"}` and firing `PUT /api/v1/webhooks/{id}`.
+
+For custom topologies, pass a JSON fixture file via `-data`:
 
 ```bash
 go run ./cmd/mock-api-server -data /path/to/fixture.json -log-level debug

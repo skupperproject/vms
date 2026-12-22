@@ -18,8 +18,7 @@ schemas:
       user:
         post:
           - /footprints/{fpid}/deploymenttargets
-        get:
-          ...
+        get: ...
         delete:
       deployment-manager:
       deployment-monitor:
@@ -92,6 +91,7 @@ schemas:
           - awaiting-review
           - syncing-repo
           - up-to-date
+          - sync-failed
         x-sql: "TEXT DEFAULT 'never-configured'"
         default: "never-configured"
         x-update: [deployment-manager]
@@ -102,6 +102,7 @@ schemas:
           'awaiting-review'  - If there is a manual review (i.e. for a PR) occurring, this state is used.
           'syncing-repo'     - The push process is complete and we are waiting for the artifacts to take effect at the target.
           'up-to-date'       - The operational ordinal has caught up with the admin ordinal.
+          'sync-failed'      - Terminal failure state indicating that reconciling or syncing the current ordinal failed.
 paths:
   /footprints/{fpid}/deploymenttargets:
     post:

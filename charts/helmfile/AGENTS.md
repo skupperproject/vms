@@ -1,5 +1,7 @@
 # Helmfile — Agent Guide
 
+This directory describes deployment of the deprecated management controller, including the old database schema in `resources/db-setup.sql`. Do not use it as the deploy or schema model for current work. The detail below is legacy packaging.
+
 Deploy the full SkupperVMS management plane stack via Helmfile: cert-manager, PostgreSQL, and the local management-server chart.
 
 ## Scope

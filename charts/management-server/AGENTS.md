@@ -1,5 +1,7 @@
 # management-server chart — Agent Guide
 
+This chart packages the deprecated management controller. Do not use it as the deploy or schema model for current work. The detail below is legacy packaging.
+
 Helm chart that packages the management controller (MC) as a Kubernetes Deployment with Service, Ingress/HTTPRoute, RBAC, and cert-manager resources.
 
 ## Scope
